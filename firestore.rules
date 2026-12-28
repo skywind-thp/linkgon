@@ -3,14 +3,18 @@ rules_version = '2';
 // Assumed Data Model:
 // Collection /links/{code} (ID: 3-40 chars [a-zA-Z0-9_-], non-reserved):
 //   - code: string (required, immutable, matches document ID, size 3..40, not in RESERVED_CODES)
-//   - originalUrl: string (required, public http/https URL without whitespace, size 8..2048)
+//   - originalUrl: string (required, public http/https URL with dot in host and no whitespace, size 8..2048)
 //   - title: string (optional, size <= 120)
+//   - tags: list (optional, max 5 string items)
 //   - ownerId: string (required, immutable, size 1..128)
 //   - isActive: bool (required)
-//   - permanent: bool (optional, true when stored permanently)
+//   - permanent: bool (optional; when present on create must be true, immutable)
+//   - hasPassword: bool (optional, immutable by client; server-managed via Admin SDK)
+//   - passwordHash: string (optional, immutable by client; server-managed via Admin SDK)
+//   - passwordSalt: string (optional, immutable by client; server-managed via Admin SDK)
 //   - clickCount: int (required, 0 on create, immutable by client; server-managed via Admin SDK)
-//   - dailyClicks: map (optional, immutable by client; server-managed via Admin SDK)
-//   - referrerCounts: map (optional, immutable by client; server-managed via Admin SDK)
+//   - dailyClicks: map (optional, empty on create, immutable by client; server-managed via Admin SDK)
+//   - referrerCounts: map (optional, empty on create, immutable by client; server-managed via Admin SDK)
 //   - createdAt: timestamp (required, immutable)
 //   - updatedAt: timestamp (required)
 //   - lastClickedAt: timestamp (optional, immutable by client; server-managed via Admin SDK)
@@ -19,11 +23,11 @@ rules_version = '2';
 // Collection /links/{code}:
 //   - get, list: authenticated owner only (resource.data.ownerId == request.auth.uid)
 //   - create: authenticated user creating own link (ownerId == request.auth.uid, clickCount == 0, no lastClickedAt)
-//   - update: authenticated owner only; mutable fields: originalUrl, title, isActive, updatedAt
+//   - update: authenticated owner only; mutable fields: originalUrl, title, tags, isActive, updatedAt
 //   - delete: denied (shortened links are stored permanently)
 // All other paths: denied by default.
-// Note: Public redirects, alias checks, click/referrer analytics, and guest link operations
-// are executed exclusively server-side via Firebase Admin SDK.
+// Note: Public redirects, password verification, alias checks, click/referrer analytics,
+// and guest link operations are executed exclusively server-side via Firebase Admin SDK.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -48,7 +52,7 @@ service cloud.firestore {
         'api', 'assets', 'favicon', 'robots', 'sitemap',
         'login', 'signin', 'signup', 'auth', 'admin',
         'dashboard', 'settings', 'about', 'privacy', 'terms',
-        'health', 'index', 'static', 'public'
+        'health', 'index', 'static', 'public', 'manifest', 'sw'
       ];
     }
 
@@ -60,48 +64,58 @@ service cloud.firestore {
         && !isReservedCode(code);
     }
 
+    // Requires a dot in the host portion and disallows whitespace
     function isValidUrl(url) {
       return url is string
         && url.size() >= 8
         && url.size() <= 2048
-        && url.matches('^https?://[^\\s/]+\\S*$');
+        && url.matches('^https?://[^\\s/.]+([.][^\\s/]+)+\\S*$');
     }
 
     function isValidOptionalTitle(data) {
       return !('title' in data) || (data.title is string && data.title.size() <= 120);
     }
 
+    function isValidOptionalTags(data) {
+      return !('tags' in data) || (data.tags is list && data.tags.size() <= 5);
+    }
+
     function isValidOptionalPermanent(data) {
       return !('permanent' in data) || data.permanent is bool;
+    }
+
+    function isValidOptionalPasswordFlags(data) {
+      return (!('hasPassword' in data) || data.hasPassword is bool)
+        && (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() <= 256))
+        && (!('passwordSalt' in data) || (data.passwordSalt is string && data.passwordSalt.size() <= 128));
     }
 
     function isValidOptionalLastClicked(data) {
       return !('lastClickedAt' in data) || data.lastClickedAt is timestamp;
     }
 
-    function isValidOptionalStatsMaps(data) {
-      return (!('dailyClicks' in data) || (data.dailyClicks is map && data.dailyClicks.size() <= 400))
-        && (!('referrerCounts' in data) || (data.referrerCounts is map && data.referrerCounts.size() <= 200));
-    }
-
     function isValidLink(data, code) {
       return hasRequiredFields(['code', 'originalUrl', 'ownerId', 'isActive', 'clickCount', 'createdAt', 'updatedAt'])
         && hasOnlyAllowedFields([
-          'code', 'originalUrl', 'title', 'ownerId', 'isActive', 'permanent',
+          'code', 'originalUrl', 'title', 'tags', 'ownerId', 'isActive', 'permanent',
+          'hasPassword', 'passwordHash', 'passwordSalt',
           'clickCount', 'dailyClicks', 'referrerCounts', 'createdAt', 'updatedAt', 'lastClickedAt'
         ])
         && data.code == code
         && isValidCode(data.code)
         && isValidUrl(data.originalUrl)
         && isValidOptionalTitle(data)
+        && isValidOptionalTags(data)
         && isValidOptionalPermanent(data)
+        && isValidOptionalPasswordFlags(data)
         && data.ownerId is string
         && data.ownerId.size() >= 1
         && data.ownerId.size() <= 128
         && data.isActive is bool
         && data.clickCount is int
         && data.clickCount >= 0
-        && isValidOptionalStatsMaps(data)
+        && (!('dailyClicks' in data) || data.dailyClicks is map)
+        && (!('referrerCounts' in data) || data.referrerCounts is map)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && isValidOptionalLastClicked(data);
@@ -115,6 +129,10 @@ service cloud.firestore {
         && isValidLink(request.resource.data, code)
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.clickCount == 0
+        && (!('permanent' in request.resource.data) || request.resource.data.permanent == true)
+        && !('hasPassword' in request.resource.data)
+        && !('passwordHash' in request.resource.data)
+        && !('passwordSalt' in request.resource.data)
         && !('lastClickedAt' in request.resource.data)
         && (!('dailyClicks' in request.resource.data) || request.resource.data.dailyClicks.size() == 0)
         && (!('referrerCounts' in request.resource.data) || request.resource.data.referrerCounts.size() == 0)
@@ -124,7 +142,10 @@ service cloud.firestore {
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
         && isValidLink(request.resource.data, code)
-        && areImmutableFieldsUnchanged(['code', 'ownerId', 'permanent', 'clickCount', 'dailyClicks', 'referrerCounts', 'createdAt', 'lastClickedAt'])
+        && areImmutableFieldsUnchanged([
+          'code', 'ownerId', 'permanent', 'hasPassword', 'passwordHash', 'passwordSalt',
+          'clickCount', 'dailyClicks', 'referrerCounts', 'createdAt', 'lastClickedAt'
+        ])
         && request.resource.data.updatedAt == request.time;
 
       allow delete: if false;
