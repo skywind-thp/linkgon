@@ -558,6 +558,10 @@ app.get('/:code', (req, res, next) => {
   return handleRedirect(req, res);
 });
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Không tìm thấy API.' });
+});
+
 app.use((_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
 });
