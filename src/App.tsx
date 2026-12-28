@@ -16,6 +16,7 @@ import {
   XCircle,
   SlidersHorizontal,
   RefreshCw,
+  KeyRound,
 } from 'lucide-react';
 import type { AliasStatus, ShortLink } from './types';
 import {
@@ -26,14 +27,18 @@ import {
   formatRelativeTimeVi,
   getOrCreateClientId,
   normalizeUrl,
+  setStoredClientId,
 } from './utils';
 import { QrModal } from './components/QrModal';
 import { EditLinkModal } from './components/EditLinkModal';
+import { AnalyticsModal } from './components/AnalyticsModal';
+import { RecoveryModal } from './components/RecoveryModal';
 
 type FilterStatus = 'all' | 'active' | 'paused';
+const PAGE_SIZE = 50;
 
 export default function App() {
-  const clientId = useMemo(() => getOrCreateClientId(), []);
+  const [clientId, setClientId] = useState<string>(() => getOrCreateClientId());
 
   // Shortener form state
   const [longUrl, setLongUrl] = useState('');
@@ -48,6 +53,9 @@ export default function App() {
 
   // Links list state
   const [links, setLinks] = useState<ShortLink[]>([]);
+  const [totalLinksCount, setTotalLinksCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [linksLoading, setLinksLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -58,23 +66,28 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [qrLink, setQrLink] = useState<ShortLink | null>(null);
   const [editingLink, setEditingLink] = useState<ShortLink | null>(null);
+  const [analyticsLink, setAnalyticsLink] = useState<ShortLink | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const toastTimer = useRef<number | null>(null);
 
   const loadLinks = useCallback(
-    async (silent = false) => {
+    async (silent = false, targetClientId?: string) => {
+      const activeId = targetClientId || clientId;
       if (silent) {
         setRefreshing(true);
       } else {
         setLinksLoading(true);
       }
       try {
-        const res = await fetch('/api/links', {
-          headers: { 'X-Client-Id': clientId },
+        const res = await fetch(`/api/links?limit=${PAGE_SIZE}&offset=0`, {
+          headers: { 'X-Client-Id': activeId },
         });
         if (!res.ok) return;
         const data = await res.json();
         if (Array.isArray(data.links)) {
           setLinks(data.links);
+          setTotalLinksCount(typeof data.total === 'number' ? data.total : data.links.length);
+          setHasMore(Boolean(data.hasMore));
         }
       } catch (err) {
         console.error('Failed to load links:', err);
@@ -85,6 +98,34 @@ export default function App() {
     },
     [clientId]
   );
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`/api/links?limit=${PAGE_SIZE}&offset=${links.length}`, {
+        headers: { 'X-Client-Id': clientId },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.links)) {
+        setLinks((prev) => {
+          const existingCodes = new Set(prev.map((i) => i.code));
+          const merged = [...prev];
+          for (const item of data.links) {
+            if (!existingCodes.has(item.code)) merged.push(item);
+          }
+          return merged;
+        });
+        setTotalLinksCount(typeof data.total === 'number' ? data.total : totalLinksCount);
+        setHasMore(Boolean(data.hasMore));
+      }
+    } catch (err) {
+      console.error('Failed to load more links:', err);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   // Initial load + refresh when returning to tab
   useEffect(() => {
@@ -174,7 +215,18 @@ export default function App() {
       setCopiedId(id);
       window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
     }
-    showToast('Đã sao chép đường dẫn vào bộ nhớ tạm!');
+    showToast('Đã sao chép vào bộ nhớ tạm!');
+  };
+
+  const handleRestoreClientId = (newId: string) => {
+    if (!setStoredClientId(newId)) {
+      showToast('Mã khôi phục không hợp lệ.');
+      return;
+    }
+    setClientId(newId);
+    setLatestLink(null);
+    loadLinks(false, newId);
+    showToast('Đã đồng bộ danh sách đường dẫn theo mã khôi phục!');
   };
 
   const handleShorten = async (e: FormEvent) => {
@@ -183,7 +235,9 @@ export default function App() {
 
     const normalized = normalizeUrl(longUrl);
     if (!normalized) {
-      setFormError('Vui lòng nhập đường dẫn web hợp lệ (ví dụ: https://example.com/bai-viet).');
+      setFormError(
+        'Vui lòng nhập đường dẫn web công khai hợp lệ (ví dụ: https://example.com/bai-viet).'
+      );
       return;
     }
 
@@ -236,6 +290,7 @@ export default function App() {
       const created: ShortLink = data.link;
       setLatestLink(created);
       setLinks((prev) => [created, ...prev.filter((item) => item.code !== created.code)]);
+      setTotalLinksCount((prev) => prev + 1);
       setLongUrl('');
       setCustomAlias('');
       setTitle('');
@@ -269,6 +324,7 @@ export default function App() {
     const updated: ShortLink = data.link;
     setLinks((prev) => prev.map((item) => (item.code === updated.code ? updated : item)));
     if (latestLink?.code === updated.code) setLatestLink(updated);
+    if (analyticsLink?.code === updated.code) setAnalyticsLink(updated);
     showToast('Đã cập nhật đường dẫn!');
   };
 
@@ -287,11 +343,11 @@ export default function App() {
   };
 
   const stats = useMemo(() => {
-    const totalLinks = links.length;
+    const totalLinks = Math.max(totalLinksCount, links.length);
     const totalClicks = links.reduce((sum, item) => sum + (item.clickCount || 0), 0);
     const activeLinks = links.filter((item) => item.isActive).length;
     return { totalLinks, totalClicks, activeLinks };
-  }, [links]);
+  }, [links, totalLinksCount]);
 
   const filteredLinks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -307,7 +363,7 @@ export default function App() {
     });
   }, [links, searchQuery, filterStatus]);
 
-  const shortHostLabel = typeof window !== 'undefined' ? window.location.host : 'linkgo';
+  const shortHostLabel = typeof window !== 'undefined' ? window.location.host : 'linkgo.cloud.run';
 
   return (
     <div className="min-h-screen bg-slate-50 bg-grid text-slate-900">
@@ -329,13 +385,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="hidden items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 sm:inline-flex">
+            <span className="hidden items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 md:inline-flex">
               <InfinityIcon className="h-3.5 w-3.5" />
               Lưu trữ trọn đời
             </span>
-            <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
-              Không cần đăng nhập
-            </span>
+            <button
+              onClick={() => setRecoveryOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-indigo-200 hover:bg-indigo-50/60 hover:text-indigo-700"
+              title="Sao lưu, xuất CSV/JSON hoặc khôi phục mã danh sách"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-indigo-600" />
+              <span>Sao lưu</span>
+            </button>
           </div>
         </div>
       </header>
@@ -351,7 +412,7 @@ export default function App() {
           </h1>
           <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-slate-600 sm:text-base">
             Biến đường link dài thành liên kết ngắn gọn, <strong>lưu trữ trọn đời</strong> và không
-            bao giờ hết hạn. Hỗ trợ tùy chỉnh tên đường dẫn, tạo mã QR và thống kê lượt truy cập.
+            cần đăng nhập. Hỗ trợ mã QR PNG/SVG và thống kê lượt nhấn theo ngày.
           </p>
         </section>
 
@@ -486,7 +547,7 @@ export default function App() {
                   <div className="min-w-0">
                     <div className="mb-1 inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
                       <CheckCircle2 className="h-4 w-4" />
-                      Đường dẫn rút gọn đã sẵn sàng!
+                      Đường dẫn rút gọn đã sẵn sàng (lưu trữ trọn đời)!
                     </div>
                     <div className="truncate font-mono text-base font-bold text-indigo-700">
                       {buildShortUrl(latestLink.code)}
@@ -678,10 +739,13 @@ export default function App() {
                             </div>
 
                             <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-500">
-                              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-semibold text-slate-700">
+                              <button
+                                onClick={() => setAnalyticsLink(item)}
+                                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-semibold text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700"
+                              >
                                 <BarChart3 className="h-3 w-3 text-indigo-500" />
                                 {item.clickCount} lượt nhấn
-                              </span>
+                              </button>
                               <span>Tạo {formatRelativeTimeVi(item.createdAt)}</span>
                               {item.lastClickedAt && (
                                 <span>Nhấn gần nhất {formatRelativeTimeVi(item.lastClickedAt)}</span>
@@ -706,9 +770,17 @@ export default function App() {
                               </span>
                             </button>
                             <button
+                              onClick={() => setAnalyticsLink(item)}
+                              className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-indigo-600"
+                              title="Xem thống kê chi tiết"
+                              aria-label="Xem thống kê chi tiết"
+                            >
+                              <BarChart3 className="h-4 w-4" />
+                            </button>
+                            <button
                               onClick={() => setQrLink(item)}
                               className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-indigo-600"
-                              title="Xem mã QR"
+                              title="Xem & tải mã QR (PNG/SVG)"
                               aria-label="Xem mã QR"
                             >
                               <QrCode className="h-4 w-4" />
@@ -738,6 +810,19 @@ export default function App() {
                       </div>
                     );
                   })}
+
+                  {hasMore && (
+                    <div className="pt-2 text-center">
+                      <button
+                        onClick={handleLoadMore}
+                        disabled={loadingMore}
+                        className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-indigo-200 hover:text-indigo-700 disabled:opacity-60"
+                      >
+                        {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Tải thêm ({totalLinksCount - links.length} đường dẫn còn lại)
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -745,29 +830,29 @@ export default function App() {
             <div className="grid gap-4 sm:grid-cols-3">
               <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
-                  <Link2 className="h-5 w-5" />
+                  <InfinityIcon className="h-5 w-5" />
                 </div>
-                <h3 className="text-sm font-bold text-slate-900">Tên rút gọn tùy chỉnh</h3>
+                <h3 className="text-sm font-bold text-slate-900">Lưu trữ trọn đời</h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Tự chọn bí danh ngắn gọn, chuyên nghiệp và kiểm tra trùng lặp ngay khi gõ.
+                  Mọi đường dẫn rút gọn không bao giờ hết hạn và hỗ trợ mã khôi phục, xuất CSV/JSON.
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
                   <QrCode className="h-5 w-5" />
                 </div>
-                <h3 className="text-sm font-bold text-slate-900">Mã QR độ nét cao</h3>
+                <h3 className="text-sm font-bold text-slate-900">Mã QR PNG &amp; SVG</h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Tạo và tải ảnh PNG mã QR tức thì cho từng liên kết để in ấn hoặc chia sẻ.
+                  Tạo và tải ảnh mã QR độ nét cao tức thì cho từng liên kết để in ấn hoặc chia sẻ.
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-violet-50 text-violet-600">
                   <BarChart3 className="h-5 w-5" />
                 </div>
-                <h3 className="text-sm font-bold text-slate-900">Thống kê lượt nhấn</h3>
+                <h3 className="text-sm font-bold text-slate-900">Thống kê chi tiết</h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Theo dõi số lượt truy cập, tạm dừng hoặc cập nhật link đích bất cứ lúc nào.
+                  Theo dõi biểu đồ lượt nhấn 7/30 ngày, nguồn truy cập và cập nhật đích đến mọi lúc.
                 </p>
               </div>
             </div>
@@ -786,6 +871,15 @@ export default function App() {
         link={editingLink}
         onClose={() => setEditingLink(null)}
         onSave={handleUpdateLink}
+      />
+      <AnalyticsModal link={analyticsLink} onClose={() => setAnalyticsLink(null)} />
+      <RecoveryModal
+        open={recoveryOpen}
+        clientId={clientId}
+        links={links}
+        onClose={() => setRecoveryOpen(false)}
+        onRestoreClientId={handleRestoreClientId}
+        onCopy={(t) => handleCopy(t)}
       />
 
       {/* Toast */}

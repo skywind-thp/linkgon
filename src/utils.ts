@@ -1,39 +1,27 @@
-export const CODE_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
+export {
+  CODE_REGEX,
+  CLIENT_ID_REGEX,
+  RESERVED_CODES,
+  isPrivateOrLocalHost,
+  isSafeHttpUrl,
+  normalizeUrl,
+  extractReferrerHost,
+  getDateKey,
+} from '../shared/linkRules.js';
 
-export const RESERVED_CODES = new Set([
-  'api',
-  'assets',
-  'favicon',
-  'robots',
-  'sitemap',
-  'login',
-  'signin',
-  'signup',
-  'auth',
-  'admin',
-  'dashboard',
-  'settings',
-  'about',
-  'privacy',
-  'terms',
-  'health',
-  'index',
-  'static',
-  'public',
-]);
-
-const CLIENT_ID_KEY = 'linkgo_client_id';
+import { CLIENT_ID_KEY_FALLBACK } from './utilsConstants';
+import { CLIENT_ID_REGEX } from '../shared/linkRules.js';
 
 export function getOrCreateClientId(): string {
   try {
-    const existing = window.localStorage.getItem(CLIENT_ID_KEY);
-    if (existing && /^[a-zA-Z0-9_-]{12,80}$/.test(existing)) {
+    const existing = window.localStorage.getItem(CLIENT_ID_KEY_FALLBACK);
+    if (existing && CLIENT_ID_REGEX.test(existing)) {
       return existing;
     }
     const bytes = new Uint8Array(18);
     crypto.getRandomValues(bytes);
     const id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    window.localStorage.setItem(CLIENT_ID_KEY, id);
+    window.localStorage.setItem(CLIENT_ID_KEY_FALLBACK, id);
     return id;
   } catch {
     const bytes = new Uint8Array(18);
@@ -42,30 +30,14 @@ export function getOrCreateClientId(): string {
   }
 }
 
-export function normalizeUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  let candidate = trimmed;
-  if (!/^https?:\/\//i.test(candidate)) {
-    candidate = `https://${candidate}`;
-  }
-
+export function setStoredClientId(newId: string): boolean {
+  const trimmed = newId.trim();
+  if (!CLIENT_ID_REGEX.test(trimmed)) return false;
   try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (!parsed.hostname || !parsed.hostname.includes('.')) {
-      if (parsed.hostname !== 'localhost') {
-        return null;
-      }
-    }
-    const result = parsed.toString();
-    if (result.length > 2048) return null;
-    return result;
+    window.localStorage.setItem(CLIENT_ID_KEY_FALLBACK, trimmed);
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 

@@ -6,6 +6,8 @@ export interface ShortLink {
   isActive: boolean;
   permanent?: boolean;
   clickCount: number;
+  dailyClicks?: Record<string, number>;
+  referrerCounts?: Record<string, number>;
   createdAt?: number | null;
   updatedAt?: number | null;
   lastClickedAt?: number | null;
