@@ -22,6 +22,7 @@ import {
   Sun,
   Moon,
   Layers,
+  Eye,
 } from 'lucide-react';
 import type { AliasStatus, ShortLink, SortOption } from './types';
 import {
@@ -29,6 +30,7 @@ import {
   MAX_BULK_URLS,
   RESERVED_CODES,
   THEME_KEY,
+  appendUtmParams,
   buildShortUrl,
   extractDomain,
   formatRelativeTimeVi,
@@ -68,17 +70,22 @@ export default function App() {
   const [title, setTitle] = useState('');
   const [tagsInput, setTagsInput] = useState('');
   const [password, setPassword] = useState('');
+  const [utmSource, setUtmSource] = useState('');
+  const [utmMedium, setUtmMedium] = useState('');
+  const [utmCampaign, setUtmCampaign] = useState('');
   const [showOptions, setShowOptions] = useState(true);
   const [aliasStatus, setAliasStatus] = useState<AliasStatus>('idle');
   const [aliasMessage, setAliasMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [latestLink, setLatestLink] = useState<ShortLink | null>(null);
+  const [bulkCreatedLinks, setBulkCreatedLinks] = useState<ShortLink[]>([]);
   const [bulkSummary, setBulkSummary] = useState<{ created: number; skipped: number } | null>(null);
 
   // Links list state
   const [links, setLinks] = useState<ShortLink[]>([]);
   const [totalLinksCount, setTotalLinksCount] = useState(0);
+  const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [linksLoading, setLinksLoading] = useState(true);
@@ -116,7 +123,7 @@ export default function App() {
         setLinksLoading(true);
       }
       try {
-        const res = await fetch(`/api/links?limit=${PAGE_SIZE}&offset=0`, {
+        const res = await fetch(`/api/links?limit=${PAGE_SIZE}`, {
           headers: { 'X-Client-Id': activeId },
         });
         if (!res.ok) return;
@@ -124,6 +131,7 @@ export default function App() {
         if (Array.isArray(data.links)) {
           setLinks(data.links);
           setTotalLinksCount(typeof data.total === 'number' ? data.total : data.links.length);
+          setNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
           setHasMore(Boolean(data.hasMore));
         }
       } catch (err) {
@@ -137,10 +145,10 @@ export default function App() {
   );
 
   const handleLoadMore = async () => {
-    if (loadingMore || !hasMore) return;
+    if (loadingMore || !hasMore || !nextCursor) return;
     setLoadingMore(true);
     try {
-      const res = await fetch(`/api/links?limit=${PAGE_SIZE}&offset=${links.length}`, {
+      const res = await fetch(`/api/links?limit=${PAGE_SIZE}&cursor=${nextCursor}`, {
         headers: { 'X-Client-Id': clientId },
       });
       if (!res.ok) return;
@@ -155,6 +163,7 @@ export default function App() {
           return merged;
         });
         setTotalLinksCount(typeof data.total === 'number' ? data.total : totalLinksCount);
+        setNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
         setHasMore(Boolean(data.hasMore));
       }
     } catch (err) {
@@ -344,7 +353,8 @@ export default function App() {
         if (created.length > 0) {
           setLinks((prev) => [...created, ...prev]);
           setTotalLinksCount((prev) => prev + created.length);
-          setLatestLink(created[0]);
+          setLatestLink(null);
+          setBulkCreatedLinks(created);
         }
         setBulkSummary({ created: created.length, skipped: skipped.length });
         setBulkInput('');
@@ -360,7 +370,11 @@ export default function App() {
     }
 
     // Single shorten
-    const normalized = normalizeUrl(longUrl);
+    const normalized = appendUtmParams(longUrl, {
+      source: utmSource,
+      medium: utmMedium,
+      campaign: utmCampaign,
+    });
     if (!normalized) {
       setFormError(
         'Vui lòng nhập đường dẫn web công khai hợp lệ (ví dụ: https://example.com/bai-viet).'
@@ -418,6 +432,7 @@ export default function App() {
 
       const created: ShortLink = data.link;
       setLatestLink(created);
+      setBulkCreatedLinks([]);
       setLinks((prev) => [created, ...prev.filter((item) => item.code !== created.code)]);
       setTotalLinksCount((prev) => prev + 1);
       setLongUrl('');
@@ -425,6 +440,9 @@ export default function App() {
       setTitle('');
       setTagsInput('');
       setPassword('');
+      setUtmSource('');
+      setUtmMedium('');
+      setUtmCampaign('');
       setAliasStatus('idle');
       setAliasMessage('');
       showToast('Tạo đường dẫn rút gọn thành công!');
@@ -797,6 +815,40 @@ export default function App() {
                       className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs text-slate-900 placeholder:text-slate-400 outline-none transition focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                     />
                   </div>
+
+                  {mode === 'single' && (
+                    <div className="sm:col-span-2">
+                      <div className="mb-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        Tham số UTM chiến dịch (tùy chọn)
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <input
+                          type="text"
+                          value={utmSource}
+                          onChange={(e) => setUtmSource(e.target.value)}
+                          maxLength={64}
+                          placeholder="utm_source (vd: facebook)"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <input
+                          type="text"
+                          value={utmMedium}
+                          onChange={(e) => setUtmMedium(e.target.value)}
+                          maxLength={64}
+                          placeholder="utm_medium (vd: social)"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <input
+                          type="text"
+                          value={utmCampaign}
+                          onChange={(e) => setUtmCampaign(e.target.value)}
+                          maxLength={64}
+                          placeholder="utm_campaign (vd: tet_2027)"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -808,12 +860,59 @@ export default function App() {
               )}
 
               {bulkSummary && (
-                <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs font-medium text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
-                  <span>
-                    Đã rút gọn thành công <strong>{bulkSummary.created}</strong> đường dẫn
-                    {bulkSummary.skipped > 0 ? ` (bỏ qua ${bulkSummary.skipped} dòng không hợp lệ)` : ''}.
-                  </span>
+                <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 dark:border-indigo-800 dark:bg-indigo-950/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-indigo-800 dark:text-indigo-200">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                      <span>
+                        Đã rút gọn thành công <strong>{bulkSummary.created}</strong> đường dẫn
+                        {bulkSummary.skipped > 0 ? ` (bỏ qua ${bulkSummary.skipped} dòng không hợp lệ)` : ''}.
+                      </span>
+                    </div>
+                    {bulkCreatedLinks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopy(
+                            bulkCreatedLinks.map((l) => buildShortUrl(l.code)).join('\n'),
+                            'bulk-copy-all'
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
+                      >
+                        {copiedId === 'bulk-copy-all' ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedId === 'bulk-copy-all' ? 'Đã chép tất cả' : 'Sao chép tất cả'}
+                      </button>
+                    )}
+                  </div>
+                  {bulkCreatedLinks.length > 0 && (
+                    <div className="mt-3 max-h-40 space-y-1.5 overflow-y-auto rounded-xl border border-indigo-100 bg-white p-2.5 dark:border-indigo-900 dark:bg-slate-900">
+                      {bulkCreatedLinks.map((item) => {
+                        const sUrl = buildShortUrl(item.code);
+                        return (
+                          <div
+                            key={item.code}
+                            className="flex items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="truncate font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                              {sUrl}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(sUrl, `bulk-${item.code}`)}
+                              className="shrink-0 text-[11px] font-semibold text-slate-500 hover:text-indigo-600 dark:text-slate-400"
+                            >
+                              {copiedId === `bulk-${item.code}` ? 'Đã chép' : 'Chép'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </form>
@@ -1104,6 +1203,16 @@ export default function App() {
                                 {copiedId === item.code ? 'Đã chép' : 'Sao chép'}
                               </span>
                             </button>
+                            <a
+                              href={`${shortUrl}+`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                              title="Xem trước liên kết đích (+)"
+                              aria-label="Xem trước liên kết đích"
+                            >
+                              <Eye className="h-4 w-4" />
+                            </a>
                             <button
                               onClick={() => setAnalyticsLink(item)}
                               className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 transition hover:bg-slate-50 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
