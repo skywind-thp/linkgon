@@ -1,16 +1,13 @@
-import type { Timestamp } from 'firebase/firestore';
-
 export interface ShortLink {
   id: string;
   code: string;
   originalUrl: string;
   title?: string;
-  ownerId: string;
   isActive: boolean;
   clickCount: number;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
-  lastClickedAt?: Timestamp | null;
+  createdAt?: number | null;
+  updatedAt?: number | null;
+  lastClickedAt?: number | null;
 }
 
 export type AliasStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'reserved';

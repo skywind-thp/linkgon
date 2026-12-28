@@ -50,7 +50,7 @@ export function QrModal({ link, onClose, onCopy }: QrModalProps) {
     if (!dataUrl) return;
     const a = document.createElement('a');
     a.href = dataUrl;
-    a.download = `linkgon-${link.code}.png`;
+    a.download = `linkgo-${link.code}.png`;
     a.click();
   };
 

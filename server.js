@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +22,9 @@ const app = express();
 app.use(express.json({ limit: '64kb' }));
 
 const CODE_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
+const CLIENT_ID_REGEX = /^[a-zA-Z0-9_-]{12,80}$/;
+const SHORT_ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
 const RESERVED_CODES = new Set([
   'api',
   'assets',
@@ -49,10 +53,82 @@ function isSafeHttpUrl(value) {
   }
   try {
     const parsed = new URL(value);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (!parsed.hostname || /\s/.test(value)) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+function normalizeUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+      return null;
+    }
+    const result = parsed.toString();
+    if (result.length > 2048) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+function generateShortCode(length = 6) {
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += SHORT_ALPHABET[bytes[i] % SHORT_ALPHABET.length];
+  }
+  return out;
+}
+
+function getClientId(req) {
+  const raw = req.headers['x-client-id'];
+  if (typeof raw === 'string' && CLIENT_ID_REGEX.test(raw.trim())) {
+    return raw.trim();
+  }
+  return null;
+}
+
+function toTimestampMs(val) {
+  if (!val) return null;
+  if (typeof val.toMillis === 'function') return val.toMillis();
+  if (typeof val === 'number') return val;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function serializeLink(docId, data) {
+  return {
+    id: docId,
+    code: String(data.code || docId),
+    originalUrl: String(data.originalUrl || ''),
+    title: typeof data.title === 'string' ? data.title : '',
+    isActive: data.isActive !== false,
+    clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
+    createdAt: toTimestampMs(data.createdAt),
+    updatedAt: toTimestampMs(data.updatedAt),
+    lastClickedAt: toTimestampMs(data.lastClickedAt),
+  };
 }
 
 function escapeHtml(text) {
@@ -70,7 +146,7 @@ function renderStatusPage({ status, title, message, code }) {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(title)} — LinkGọn</title>
+  <title>${escapeHtml(title)} — LinkGo</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -135,7 +211,7 @@ function renderStatusPage({ status, title, message, code }) {
     <div class="badge">HTTP ${escapeHtml(status)}</div>
     <h1>${escapeHtml(title)}</h1>
     <p>${message}${code ? `<br /><span class="code">/${escapeHtml(code)}</span>` : ''}</p>
-    <a class="btn" href="/">Về trang chủ LinkGọn</a>
+    <a class="btn" href="/">Về trang chủ LinkGo</a>
   </div>
 </body>
 </html>`;
@@ -178,9 +254,221 @@ app.get('/api/links/check', async (req, res) => {
   }
 });
 
+// List links created by this browser client (no login required)
+app.get('/api/links', async (req, res) => {
+  const clientId = getClientId(req);
+  if (!clientId) {
+    return res.json({ links: [] });
+  }
+  try {
+    const snap = await db
+      .collection('links')
+      .where('ownerId', '==', `guest:${clientId}`)
+      .limit(200)
+      .get();
+    const links = snap.docs
+      .map((d) => serializeLink(d.id, d.data() || {}))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({ links });
+  } catch (err) {
+    console.error('Error listing links:', err);
+    return res.status(500).json({ error: 'Không thể tải danh sách đường dẫn.' });
+  }
+});
+
+// Create a shortened link without requiring sign-in
+app.post('/api/links', async (req, res) => {
+  const clientId = getClientId(req);
+  if (!clientId) {
+    return res.status(400).json({ error: 'Thiếu mã định danh trình duyệt, vui lòng tải lại trang.' });
+  }
+
+  const normalized = normalizeUrl(req.body?.originalUrl);
+  if (!normalized) {
+    return res.status(400).json({
+      error: 'Vui lòng nhập đường dẫn web hợp lệ (ví dụ: https://example.com/bai-viet).',
+    });
+  }
+
+  const desiredAlias = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  if (title.length > 120) {
+    return res.status(400).json({ error: 'Ghi chú / tiêu đề tối đa 120 ký tự.' });
+  }
+
+  if (desiredAlias) {
+    if (!CODE_REGEX.test(desiredAlias)) {
+      return res.status(400).json({
+        error: 'Tên rút gọn tùy chỉnh gồm 3–40 ký tự (chữ, số, dấu - hoặc _).',
+      });
+    }
+    if (RESERVED_CODES.has(desiredAlias.toLowerCase())) {
+      return res.status(409).json({
+        error: 'Tên rút gọn này được hệ thống sử dụng, vui lòng chọn tên khác.',
+      });
+    }
+  }
+
+  const ownerId = `guest:${clientId}`;
+
+  try {
+    let finalCode = desiredAlias;
+    const nowMs = Date.now();
+    const baseDoc = {
+      originalUrl: normalized,
+      ownerId,
+      isActive: true,
+      clickCount: 0,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (title) {
+      baseDoc.title = title;
+    }
+
+    if (finalCode) {
+      try {
+        await db.collection('links').doc(finalCode).create({
+          ...baseDoc,
+          code: finalCode,
+        });
+      } catch (err) {
+        if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
+          return res.status(409).json({
+            error: 'Tên rút gọn này đã có người sử dụng, vui lòng chọn tên khác.',
+          });
+        }
+        throw err;
+      }
+    } else {
+      let created = false;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const candidate = generateShortCode(attempt < 3 ? 6 : 7);
+        if (RESERVED_CODES.has(candidate.toLowerCase())) continue;
+        try {
+          await db.collection('links').doc(candidate).create({
+            ...baseDoc,
+            code: candidate,
+          });
+          finalCode = candidate;
+          created = true;
+          break;
+        } catch (err) {
+          if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!created) {
+        return res.status(503).json({ error: 'Không thể tạo mã rút gọn lúc này, vui lòng thử lại.' });
+      }
+    }
+
+    return res.status(201).json({
+      link: {
+        id: finalCode,
+        code: finalCode,
+        originalUrl: normalized,
+        title,
+        isActive: true,
+        clickCount: 0,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        lastClickedAt: null,
+      },
+    });
+  } catch (err) {
+    console.error('Error creating link:', err);
+    return res.status(500).json({ error: 'Không thể tạo đường dẫn lúc này, vui lòng thử lại.' });
+  }
+});
+
+// Update a link owned by this browser client
+app.patch('/api/links/:code', async (req, res) => {
+  const clientId = getClientId(req);
+  const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+  if (!clientId) {
+    return res.status(401).json({ error: 'Không có quyền chỉnh sửa đường dẫn này.' });
+  }
+  if (!CODE_REGEX.test(code)) {
+    return res.status(400).json({ error: 'Mã đường dẫn không hợp lệ.' });
+  }
+
+  try {
+    const ref = db.collection('links').doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'Không tìm thấy đường dẫn.' });
+    }
+    const existing = snap.data() || {};
+    if (existing.ownerId !== `guest:${clientId}`) {
+      return res.status(403).json({ error: 'Bạn không có quyền chỉnh sửa đường dẫn này.' });
+    }
+
+    const updates = { updatedAt: FieldValue.serverTimestamp() };
+    if (req.body?.originalUrl !== undefined) {
+      const normalized = normalizeUrl(req.body.originalUrl);
+      if (!normalized) {
+        return res.status(400).json({
+          error: 'Vui lòng nhập đường dẫn web hợp lệ (bắt đầu bằng http:// hoặc https://).',
+        });
+      }
+      updates.originalUrl = normalized;
+    }
+    if (req.body?.title !== undefined) {
+      const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+      if (title.length > 120) {
+        return res.status(400).json({ error: 'Ghi chú / tiêu đề tối đa 120 ký tự.' });
+      }
+      updates.title = title;
+    }
+    if (req.body?.isActive !== undefined) {
+      updates.isActive = Boolean(req.body.isActive);
+    }
+
+    await ref.update(updates);
+    const updatedSnap = await ref.get();
+    return res.json({ link: serializeLink(code, updatedSnap.data() || {}) });
+  } catch (err) {
+    console.error('Error updating link:', err);
+    return res.status(500).json({ error: 'Không thể cập nhật đường dẫn.' });
+  }
+});
+
+// Delete a link owned by this browser client
+app.delete('/api/links/:code', async (req, res) => {
+  const clientId = getClientId(req);
+  const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+  if (!clientId) {
+    return res.status(401).json({ error: 'Không có quyền xóa đường dẫn này.' });
+  }
+  if (!CODE_REGEX.test(code)) {
+    return res.status(400).json({ error: 'Mã đường dẫn không hợp lệ.' });
+  }
+
+  try {
+    const ref = db.collection('links').doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'Không tìm thấy đường dẫn.' });
+    }
+    const existing = snap.data() || {};
+    if (existing.ownerId !== `guest:${clientId}`) {
+      return res.status(403).json({ error: 'Bạn không có quyền xóa đường dẫn này.' });
+    }
+
+    await ref.delete();
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Error deleting link:', err);
+    return res.status(500).json({ error: 'Không thể xóa đường dẫn.' });
+  }
+});
+
 async function handleRedirect(req, res) {
   const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
-  if (!CODE_REGEX.test(code)) {
+  if (!CODE_REGEX.test(code) || RESERVED_CODES.has(code.toLowerCase())) {
     return res.status(404).send(
       renderStatusPage({
         status: 404,
@@ -277,5 +565,5 @@ app.use((_req, res) => {
 const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 app.listen(port, host, () => {
-  console.log(`LinkGọn server listening at http://localhost:${port}`);
+  console.log(`LinkGo server listening at http://localhost:${port}`);
 });

@@ -1,23 +1,4 @@
-import { useEffect, useMemo, useRef, useState, FormEvent } from 'react';
-import {
-  GoogleAuthProvider,
-  User,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-} from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
+import { useCallback, useEffect, useMemo, useRef, useState, FormEvent } from 'react';
 import {
   Link2,
   Copy,
@@ -30,14 +11,12 @@ import {
   BarChart3,
   Power,
   Loader2,
-  Sparkles,
   AlertCircle,
-  LogOut,
   CheckCircle2,
   XCircle,
   SlidersHorizontal,
+  RefreshCw,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import type { AliasStatus, ShortLink } from './types';
 import {
   CODE_REGEX,
@@ -45,7 +24,7 @@ import {
   buildShortUrl,
   extractDomain,
   formatRelativeTimeVi,
-  generateShortCode,
+  getOrCreateClientId,
   normalizeUrl,
 } from './utils';
 import { QrModal } from './components/QrModal';
@@ -53,19 +32,8 @@ import { EditLinkModal } from './components/EditLinkModal';
 
 type FilterStatus = 'all' | 'active' | 'paused';
 
-function getStandaloneUrl(): string {
-  const url = new URL(window.location.href);
-  if (url.hostname === '127.0.0.1') {
-    url.hostname = 'localhost';
-  }
-  return url.toString();
-}
-
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [authLoading, setAuthLoading] = useState(false);
-  const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
+  const clientId = useMemo(() => getOrCreateClientId(), []);
 
   // Shortener form state
   const [longUrl, setLongUrl] = useState('');
@@ -80,7 +48,8 @@ export default function App() {
 
   // Links list state
   const [links, setLinks] = useState<ShortLink[]>([]);
-  const [linksLoading, setLinksLoading] = useState(false);
+  const [linksLoading, setLinksLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<FilterStatus>('all');
 
@@ -91,70 +60,39 @@ export default function App() {
   const [editingLink, setEditingLink] = useState<ShortLink | null>(null);
   const toastTimer = useRef<number | null>(null);
 
-  // Redirect 127.0.0.1 to localhost for Firebase Auth compatibility
-  useEffect(() => {
-    const standalone = new URL(window.location.href);
-    if (standalone.hostname === '127.0.0.1') {
-      standalone.hostname = 'localhost';
-      window.location.replace(standalone.toString());
-    }
-  }, []);
-
-  // Auth listener + scoped Firestore listener
-  useEffect(() => {
-    let unsubLinks: Unsubscribe | null = null;
-    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
-      unsubLinks?.();
-      unsubLinks = null;
-      setUser(currentUser);
-      setAuthReady(true);
-
-      if (!currentUser) {
-        setLinks([]);
-        setLinksLoading(false);
-        return;
+  const loadLinks = useCallback(
+    async (silent = false) => {
+      if (silent) {
+        setRefreshing(true);
+      } else {
+        setLinksLoading(true);
       }
-
-      setLinksLoading(true);
-      const q = query(collection(db, 'links'), where('ownerId', '==', currentUser.uid));
-      unsubLinks = onSnapshot(
-        q,
-        (snapshot) => {
-          const items: ShortLink[] = snapshot.docs.map((docSnap) => {
-            const data = docSnap.data();
-            return {
-              id: docSnap.id,
-              code: String(data.code || docSnap.id),
-              originalUrl: String(data.originalUrl || ''),
-              title: typeof data.title === 'string' ? data.title : '',
-              ownerId: String(data.ownerId || ''),
-              isActive: Boolean(data.isActive),
-              clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
-              createdAt: data.createdAt ?? null,
-              updatedAt: data.updatedAt ?? null,
-              lastClickedAt: data.lastClickedAt ?? null,
-            };
-          });
-          items.sort((a, b) => {
-            const am = a.createdAt?.toMillis?.() ?? Date.now();
-            const bm = b.createdAt?.toMillis?.() ?? Date.now();
-            return bm - am;
-          });
-          setLinks(items);
-          setLinksLoading(false);
-        },
-        (err) => {
-          setLinksLoading(false);
-          handleFirestoreError(err, OperationType.LIST, 'links');
+      try {
+        const res = await fetch('/api/links', {
+          headers: { 'X-Client-Id': clientId },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.links)) {
+          setLinks(data.links);
         }
-      );
-    });
+      } catch (err) {
+        console.error('Failed to load links:', err);
+      } finally {
+        setLinksLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [clientId]
+  );
 
-    return () => {
-      unsubLinks?.();
-      unsubAuth();
-    };
-  }, []);
+  // Initial load + refresh when returning to tab
+  useEffect(() => {
+    loadLinks(false);
+    const onFocus = () => loadLinks(true);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [loadLinks]);
 
   // Debounced live custom alias availability check
   useEffect(() => {
@@ -239,38 +177,6 @@ export default function App() {
     showToast('Đã sao chép đường dẫn vào bộ nhớ tạm!');
   };
 
-  const handleGoogleSignIn = async (): Promise<User | null> => {
-    const standalone = new URL(window.location.href);
-    if (standalone.hostname === '127.0.0.1') {
-      standalone.hostname = 'localhost';
-      window.location.replace(standalone.toString());
-      return null;
-    }
-
-    setAuthLoading(true);
-    setShowBrowserSignInLink(false);
-    setFormError('');
-    try {
-      const result = await signInWithPopup(auth, new GoogleAuthProvider());
-      return result.user;
-    } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (
-        window.self !== window.top ||
-        code === 'auth/popup-blocked' ||
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request' ||
-        code === 'auth/unauthorized-domain'
-      ) {
-        setShowBrowserSignInLink(true);
-      }
-      setFormError('Vui lòng đăng nhập Google để lưu và quản lý đường dẫn rút gọn.');
-      return null;
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
   const handleShorten = async (e: FormEvent) => {
     e.preventDefault();
     setFormError('');
@@ -305,93 +211,40 @@ export default function App() {
 
     setSubmitting(true);
     try {
-      let currentUser = auth.currentUser;
-      if (!currentUser) {
-        currentUser = await handleGoogleSignIn();
-        if (!currentUser) return;
+      const res = await fetch('/api/links', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientId,
+        },
+        body: JSON.stringify({
+          originalUrl: normalized,
+          code: desiredAlias || undefined,
+          title: trimmedTitle,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 409 && desiredAlias) {
+          setAliasStatus('taken');
+          setAliasMessage(data.error || 'Tên rút gọn này đã có người sử dụng.');
+        }
+        setFormError(data.error || 'Không thể tạo đường dẫn lúc này. Vui lòng thử lại.');
+        return;
       }
 
-      let finalCode = desiredAlias;
-      if (!finalCode) {
-        // Generate a unique short code and verify availability
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const candidate = generateShortCode(attempt < 3 ? 6 : 7);
-          if (RESERVED_CODES.has(candidate.toLowerCase())) continue;
-          try {
-            const checkRes = await fetch(`/api/links/check?code=${encodeURIComponent(candidate)}`);
-            const checkData = await checkRes.json();
-            if (checkData.available) {
-              finalCode = candidate;
-              break;
-            }
-          } catch {
-            finalCode = candidate;
-            break;
-          }
-        }
-        if (!finalCode) {
-          finalCode = generateShortCode(8);
-        }
-      } else {
-        // Re-check custom alias right before writing
-        try {
-          const checkRes = await fetch(`/api/links/check?code=${encodeURIComponent(finalCode)}`);
-          const checkData = await checkRes.json();
-          if (!checkData.available) {
-            setAliasStatus(checkData.reason === 'reserved' ? 'reserved' : 'taken');
-            setAliasMessage(checkData.message || 'Tên rút gọn này đã có người sử dụng.');
-            setFormError(checkData.message || 'Tên rút gọn này đã có người sử dụng.');
-            return;
-          }
-        } catch {
-          // Proceed and let Firestore rules enforce uniqueness
-        }
-      }
-
-      const payload: Record<string, unknown> = {
-        code: finalCode,
-        originalUrl: normalized,
-        ownerId: currentUser.uid,
-        isActive: true,
-        clickCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (trimmedTitle) {
-        payload.title = trimmedTitle;
-      }
-
-      try {
-        await setDoc(doc(db, 'links', finalCode), payload);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('permission')) {
-          setFormError(
-            desiredAlias
-              ? 'Tên rút gọn này có thể đã tồn tại. Vui lòng chọn tên khác.'
-              : 'Không thể tạo đường dẫn lúc này. Vui lòng thử lại.'
-          );
-          return;
-        }
-        handleFirestoreError(err, OperationType.CREATE, `links/${finalCode}`);
-      }
-
-      const created: ShortLink = {
-        id: finalCode,
-        code: finalCode,
-        originalUrl: normalized,
-        title: trimmedTitle,
-        ownerId: currentUser.uid,
-        isActive: true,
-        clickCount: 0,
-      };
+      const created: ShortLink = data.link;
       setLatestLink(created);
+      setLinks((prev) => [created, ...prev.filter((item) => item.code !== created.code)]);
       setLongUrl('');
       setCustomAlias('');
       setTitle('');
       setAliasStatus('idle');
       setAliasMessage('');
       showToast('Tạo đường dẫn rút gọn thành công!');
+    } catch (err) {
+      console.error('Error creating link:', err);
+      setFormError('Lỗi kết nối, vui lòng thử lại.');
     } finally {
       setSubmitting(false);
     }
@@ -399,35 +252,37 @@ export default function App() {
 
   const handleUpdateLink = async (
     link: ShortLink,
-    data: { originalUrl: string; title: string; isActive: boolean }
+    payload: { originalUrl: string; title: string; isActive: boolean }
   ) => {
-    const updatePayload: Record<string, unknown> = {
-      originalUrl: data.originalUrl,
-      isActive: data.isActive,
-      updatedAt: serverTimestamp(),
-    };
-    if (data.title) {
-      updatePayload.title = data.title;
-    } else {
-      updatePayload.title = '';
+    const res = await fetch(`/api/links/${encodeURIComponent(link.code)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': clientId,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Không thể cập nhật đường dẫn.');
     }
-    try {
-      await updateDoc(doc(db, 'links', link.code), updatePayload);
-      showToast('Đã cập nhật đường dẫn!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `links/${link.code}`);
-    }
+    const updated: ShortLink = data.link;
+    setLinks((prev) => prev.map((item) => (item.code === updated.code ? updated : item)));
+    if (latestLink?.code === updated.code) setLatestLink(updated);
+    showToast('Đã cập nhật đường dẫn!');
   };
 
   const handleToggleActive = async (link: ShortLink) => {
     try {
-      await updateDoc(doc(db, 'links', link.code), {
+      await handleUpdateLink(link, {
+        originalUrl: link.originalUrl,
+        title: link.title || '',
         isActive: !link.isActive,
-        updatedAt: serverTimestamp(),
       });
       showToast(link.isActive ? 'Đã tạm dừng liên kết.' : 'Đã kích hoạt lại liên kết.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `links/${link.code}`);
+      console.error(err);
+      showToast('Không thể thay đổi trạng thái.');
     }
   };
 
@@ -435,11 +290,20 @@ export default function App() {
     const confirmed = window.confirm(`Bạn có chắc muốn xóa đường dẫn /${link.code}?`);
     if (!confirmed) return;
     try {
-      await deleteDoc(doc(db, 'links', link.code));
+      const res = await fetch(`/api/links/${encodeURIComponent(link.code)}`, {
+        method: 'DELETE',
+        headers: { 'X-Client-Id': clientId },
+      });
+      if (!res.ok) {
+        showToast('Không thể xóa đường dẫn.');
+        return;
+      }
+      setLinks((prev) => prev.filter((item) => item.code !== link.code));
       if (latestLink?.code === link.code) setLatestLink(null);
       showToast('Đã xóa đường dẫn.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `links/${link.code}`);
+      console.error(err);
+      showToast('Lỗi kết nối khi xóa.');
     }
   };
 
@@ -464,7 +328,7 @@ export default function App() {
     });
   }, [links, searchQuery, filterStatus]);
 
-  const shortHostLabel = typeof window !== 'undefined' ? window.location.host : 'linkgon';
+  const shortHostLabel = typeof window !== 'undefined' ? window.location.host : 'linkgo';
 
   return (
     <div className="min-h-screen bg-slate-50 bg-grid text-slate-900">
@@ -477,59 +341,17 @@ export default function App() {
             </div>
             <div className="leading-tight">
               <span className="text-lg font-extrabold tracking-tight text-slate-900">
-                Link<span className="text-indigo-600">Gọn</span>
+                Link<span className="text-indigo-600">Go</span>
               </span>
               <span className="ml-2 hidden rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-600 sm:inline-block">
-                Rút gọn thông minh
+                Rút gọn tức thì
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            {!authReady ? (
-              <div className="h-9 w-24 animate-pulse rounded-xl bg-slate-100" />
-            ) : user ? (
-              <div className="flex items-center gap-2.5">
-                <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50 py-1 pl-1 pr-3 sm:flex">
-                  {user.photoURL ? (
-                    <img
-                      src={user.photoURL}
-                      alt={user.displayName || 'Người dùng'}
-                      className="h-6 w-6 rounded-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-6 w-6 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
-                      {(user.displayName || user.email || 'U')[0].toUpperCase()}
-                    </div>
-                  )}
-                  <span className="max-w-[140px] truncate text-xs font-semibold text-slate-700">
-                    {user.displayName || user.email}
-                  </span>
-                </div>
-                <button
-                  onClick={() => signOut(auth)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
-                  title="Đăng xuất"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Đăng xuất</span>
-                </button>
-              </div>
-            ) : (
-              <button
-                onClick={handleGoogleSignIn}
-                disabled={authLoading}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-sm transition hover:border-indigo-200 hover:bg-indigo-50/50 disabled:opacity-60 sm:text-sm"
-              >
-                {authLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
-                ) : (
-                  <Sparkles className="h-4 w-4 text-indigo-600" />
-                )}
-                Đăng nhập với Google
-              </button>
-            )}
-          </div>
+          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
+            Không cần đăng nhập
+          </span>
         </div>
       </header>
 
@@ -543,8 +365,8 @@ export default function App() {
             </span>
           </h1>
           <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            Biến những đường link dài ngoằng thành liên kết ngắn gọn, dễ nhớ. Hỗ trợ tùy chỉnh tên
-            đường dẫn, tạo mã QR sắc nét và thống kê lượt truy cập tức thì.
+            Biến đường link dài thành liên kết ngắn gọn, dễ nhớ chỉ trong một cú nhấn. Hỗ trợ tùy
+            chỉnh tên đường dẫn, tạo mã QR sắc nét và thống kê lượt truy cập.
           </p>
         </section>
 
@@ -599,11 +421,6 @@ export default function App() {
                   <SlidersHorizontal className="h-3.5 w-3.5" />
                   {showOptions ? 'Ẩn tùy chọn nâng cao' : 'Tùy chỉnh tên đường dẫn & ghi chú'}
                 </button>
-                {!user && (
-                  <span className="text-[11px] text-slate-500">
-                    Đăng nhập Google khi nhấn lưu link
-                  </span>
-                )}
               </div>
 
               {showOptions && (
@@ -616,7 +433,7 @@ export default function App() {
                       Tên rút gọn tùy chỉnh (tùy chọn)
                     </label>
                     <div className="flex items-center overflow-hidden rounded-xl border border-slate-200 bg-white focus-within:border-indigo-500 focus-within:ring-4 focus-within:ring-indigo-500/10">
-                      <span className="max-w-[125px] truncate border-r border-slate-200 bg-slate-50 px-2.5 py-2.5 font-mono text-xs text-slate-500">
+                      <span className="max-w-[140px] truncate border-r border-slate-200 bg-slate-50 px-2.5 py-2.5 font-mono text-xs text-slate-500">
                         {shortHostLabel}/
                       </span>
                       <input
@@ -670,21 +487,9 @@ export default function App() {
               )}
 
               {formError && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
-                  <div className="flex items-center gap-2">
-                    <AlertCircle className="h-4 w-4 shrink-0" />
-                    <span>{formError}</span>
-                  </div>
-                  {showBrowserSignInLink && (
-                    <a
-                      href={getStandaloneUrl()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
-                    >
-                      Mở trên trình duyệt để đăng nhập
-                    </a>
-                  )}
+                <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{formError}</span>
                 </div>
               )}
             </form>
@@ -707,7 +512,9 @@ export default function App() {
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
-                      onClick={() => handleCopy(buildShortUrl(latestLink.code), `latest-${latestLink.code}`)}
+                      onClick={() =>
+                        handleCopy(buildShortUrl(latestLink.code), `latest-${latestLink.code}`)
+                      }
                       className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700"
                     >
                       {copiedId === `latest-${latestLink.code}` ? (
@@ -742,7 +549,7 @@ export default function App() {
 
         {/* Stats & Links Management */}
         <section className="mx-auto mt-10 max-w-4xl">
-          {user ? (
+          {links.length > 0 || linksLoading ? (
             <>
               {/* Stats row */}
               <div className="mb-6 grid grid-cols-3 gap-3 sm:gap-4">
@@ -771,7 +578,18 @@ export default function App() {
 
               {/* Filter & Search bar */}
               <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                <h2 className="text-lg font-bold text-slate-900">Đường dẫn của bạn</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-bold text-slate-900">Đường dẫn đã tạo</h2>
+                  <button
+                    onClick={() => loadLinks(true)}
+                    disabled={refreshing}
+                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 transition hover:bg-slate-50 hover:text-indigo-600"
+                    title="Làm mới lượt nhấn"
+                    aria-label="Làm mới lượt nhấn"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -819,14 +637,10 @@ export default function App() {
                     <Link2 className="h-6 w-6" />
                   </div>
                   <h3 className="text-sm font-bold text-slate-800">
-                    {links.length === 0
-                      ? 'Bạn chưa có đường dẫn rút gọn nào'
-                      : 'Không tìm thấy đường dẫn phù hợp'}
+                    Không tìm thấy đường dẫn phù hợp
                   </h3>
                   <p className="mt-1 text-xs text-slate-500">
-                    {links.length === 0
-                      ? 'Dán một liên kết dài ở khung phía trên để tạo đường dẫn đầu tiên!'
-                      : 'Hãy thử đổi từ khóa tìm kiếm hoặc bộ lọc trạng thái.'}
+                    Hãy thử đổi từ khóa tìm kiếm hoặc bộ lọc trạng thái.
                   </p>
                 </div>
               ) : (
@@ -982,7 +796,7 @@ export default function App() {
 
       {/* Footer */}
       <footer className="border-t border-slate-200/70 bg-white/70 py-6 text-center text-xs text-slate-500">
-        LinkGọn © {new Date().getFullYear()} — Công cụ rút gọn &amp; quản lý đường dẫn
+        LinkGo © {new Date().getFullYear()} — Công cụ rút gọn &amp; quản lý đường dẫn
       </footer>
 
       {/* Modals */}

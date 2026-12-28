@@ -1,5 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
-
 export const CODE_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
 
 export const RESERVED_CODES = new Set([
@@ -23,6 +21,26 @@ export const RESERVED_CODES = new Set([
   'static',
   'public',
 ]);
+
+const CLIENT_ID_KEY = 'linkgo_client_id';
+
+export function getOrCreateClientId(): string {
+  try {
+    const existing = window.localStorage.getItem(CLIENT_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{12,80}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    window.localStorage.setItem(CLIENT_ID_KEY, id);
+    return id;
+  } catch {
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+}
 
 export function normalizeUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -51,25 +69,12 @@ export function normalizeUrl(raw: string): string | null {
   }
 }
 
-export function generateShortCode(length = 6): string {
-  const alphabet = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < length; i++) {
-    out += alphabet[bytes[i] % alphabet.length];
-  }
-  return out;
-}
-
 export function buildShortUrl(code: string): string {
   return `${window.location.origin}/${code}`;
 }
 
-export function formatRelativeTimeVi(ts?: Timestamp | null): string {
-  if (!ts) return 'Vừa xong';
-  const ms = typeof ts.toMillis === 'function' ? ts.toMillis() : Number(ts);
-  if (!Number.isFinite(ms)) return 'Vừa xong';
+export function formatRelativeTimeVi(ms?: number | null): string {
+  if (!ms || !Number.isFinite(ms)) return 'Vừa xong';
   const diffSec = Math.floor((Date.now() - ms) / 1000);
   if (diffSec < 45) return 'Vừa xong';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} phút trước`;
