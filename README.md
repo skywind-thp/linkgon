@@ -6,7 +6,8 @@ LinkGo là ứng dụng web rút gọn đường dẫn (URL shortener) hiện đ
 - **Tùy chỉnh bí danh (custom alias)**: Tự đặt tên đường dẫn ngắn (3–40 ký tự) kèm kiểm tra trùng lặp trực tiếp khi gõ.
 - **Chuyển hướng thật (HTTP 302)**: Mọi đường dẫn `/:code` hoặc `/r/:code` đều chuyển hướng trực tiếp về trang đích và tự động tăng bộ đếm lượt nhấn.
 - **Mã QR độ nét cao**: Tạo và tải ảnh PNG mã QR ngay trong giao diện cho từng đường dẫn.
-- **Quản lý & thống kê theo trình duyệt**: Lưu trữ, tìm kiếm, lọc trạng thái (hoạt động / tạm dừng), chỉnh sửa tiêu đề/đích đến hoặc xóa đường dẫn đã tạo ngay trên trình duyệt.
+- **Lưu trữ trọn đời**: Mọi đường dẫn rút gọn đều không bao giờ hết hạn và không thể xóa vĩnh viễn (chủ sở hữu có thể tạm dừng/kích hoạt lại hoặc chỉnh sửa đích đến khi cần).
+- **Quản lý & thống kê theo trình duyệt**: Lưu trữ, tìm kiếm, lọc trạng thái (hoạt động / tạm dừng), chỉnh sửa tiêu đề/đích đến ngay trên trình duyệt.
 
 ## Cài đặt & chạy cục bộ
 

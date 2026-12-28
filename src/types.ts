@@ -4,6 +4,7 @@ export interface ShortLink {
   originalUrl: string;
   title?: string;
   isActive: boolean;
+  permanent?: boolean;
   clickCount: number;
   createdAt?: number | null;
   updatedAt?: number | null;

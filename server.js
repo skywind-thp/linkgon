@@ -124,6 +124,7 @@ function serializeLink(docId, data) {
     originalUrl: String(data.originalUrl || ''),
     title: typeof data.title === 'string' ? data.title : '',
     isActive: data.isActive !== false,
+    permanent: data.permanent !== false,
     clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
     createdAt: toTimestampMs(data.createdAt),
     updatedAt: toTimestampMs(data.updatedAt),
@@ -318,6 +319,7 @@ app.post('/api/links', async (req, res) => {
       originalUrl: normalized,
       ownerId,
       isActive: true,
+      permanent: true,
       clickCount: 0,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
@@ -372,6 +374,7 @@ app.post('/api/links', async (req, res) => {
         originalUrl: normalized,
         title,
         isActive: true,
+        permanent: true,
         clickCount: 0,
         createdAt: nowMs,
         updatedAt: nowMs,
@@ -436,34 +439,11 @@ app.patch('/api/links/:code', async (req, res) => {
   }
 });
 
-// Delete a link owned by this browser client
-app.delete('/api/links/:code', async (req, res) => {
-  const clientId = getClientId(req);
-  const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
-  if (!clientId) {
-    return res.status(401).json({ error: 'Không có quyền xóa đường dẫn này.' });
-  }
-  if (!CODE_REGEX.test(code)) {
-    return res.status(400).json({ error: 'Mã đường dẫn không hợp lệ.' });
-  }
-
-  try {
-    const ref = db.collection('links').doc(code);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'Không tìm thấy đường dẫn.' });
-    }
-    const existing = snap.data() || {};
-    if (existing.ownerId !== `guest:${clientId}`) {
-      return res.status(403).json({ error: 'Bạn không có quyền xóa đường dẫn này.' });
-    }
-
-    await ref.delete();
-    return res.json({ ok: true });
-  } catch (err) {
-    console.error('Error deleting link:', err);
-    return res.status(500).json({ error: 'Không thể xóa đường dẫn.' });
-  }
+// Hard deletion is disabled because shortened links are stored permanently
+app.delete('/api/links/:code', async (_req, res) => {
+  return res.status(403).json({
+    error: 'Liên kết rút gọn được lưu trữ trọn đời và không thể xóa. Bạn có thể tạm dừng chuyển hướng hoặc cập nhật đường dẫn đích.',
+  });
 });
 
 async function handleRedirect(req, res) {
