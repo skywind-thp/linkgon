@@ -5,6 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import {
+  CODE_REGEX,
+  CLIENT_ID_REGEX,
+  RESERVED_CODES,
+  isSafeHttpUrl,
+  normalizeUrl,
+  extractReferrerHost,
+  getDateKey,
+} from './shared/linkRules.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,75 +28,70 @@ const adminApp = getApps().length
 const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 
-const CODE_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
-const CLIENT_ID_REGEX = /^[a-zA-Z0-9_-]{12,80}$/;
+// Security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+// Simple fixed-window in-memory rate limiter (per IP + bucket)
+const rateBuckets = new Map();
+export function createRateLimiter({ windowMs, max, message }) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const ip = (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+    const key = `${req.baseUrl || ''}${req.path}:${ip}`;
+    let bucket = rateBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      rateBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    res.setHeader('X-RateLimit-Limit', String(max));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, max - bucket.count)));
+    if (bucket.count > max) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: message || `Bạn thao tác quá nhanh, vui lòng thử lại sau ${retryAfterSec} giây.`,
+      });
+    }
+    // Occasional cleanup to keep memory bounded
+    if (rateBuckets.size > 5000) {
+      for (const [k, v] of rateBuckets) {
+        if (now >= v.resetAt) rateBuckets.delete(k);
+      }
+    }
+    return next();
+  };
+}
+
+const createLinkLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: 'Bạn tạo quá nhiều đường dẫn trong 1 phút. Vui lòng chờ giây lát rồi thử lại.',
+});
+
+const checkAliasLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 60,
+  message: 'Bạn kiểm tra tên rút gọn quá nhanh. Vui lòng thử lại sau ít giây.',
+});
+
+const updateLinkLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 30,
+  message: 'Bạn cập nhật quá nhanh. Vui lòng thử lại sau ít giây.',
+});
+
 const SHORT_ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-const RESERVED_CODES = new Set([
-  'api',
-  'assets',
-  'favicon',
-  'robots',
-  'sitemap',
-  'login',
-  'signin',
-  'signup',
-  'auth',
-  'admin',
-  'dashboard',
-  'settings',
-  'about',
-  'privacy',
-  'terms',
-  'health',
-  'index',
-  'static',
-  'public',
-]);
-
-function isSafeHttpUrl(value) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) {
-    return false;
-  }
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return false;
-    }
-    if (!parsed.hostname || /\s/.test(value)) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function normalizeUrl(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  let candidate = trimmed;
-  if (!/^https?:\/\//i.test(candidate)) {
-    candidate = `https://${candidate}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
-      return null;
-    }
-    const result = parsed.toString();
-    if (result.length > 2048) return null;
-    return result;
-  } catch {
-    return null;
-  }
-}
 
 function generateShortCode(length = 6) {
   const bytes = crypto.randomBytes(length);
@@ -117,6 +121,17 @@ function toTimestampMs(val) {
   return null;
 }
 
+function sanitizeNumberMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function serializeLink(docId, data) {
   return {
     id: docId,
@@ -126,6 +141,8 @@ function serializeLink(docId, data) {
     isActive: data.isActive !== false,
     permanent: data.permanent !== false,
     clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
+    dailyClicks: sanitizeNumberMap(data.dailyClicks),
+    referrerCounts: sanitizeNumberMap(data.referrerCounts),
     createdAt: toTimestampMs(data.createdAt),
     updatedAt: toTimestampMs(data.updatedAt),
     lastClickedAt: toTimestampMs(data.lastClickedAt),
@@ -148,6 +165,7 @@ function renderStatusPage({ status, title, message, code }) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(title)} — LinkGo</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -222,7 +240,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/links/check', async (req, res) => {
+app.get('/api/links/check', checkAliasLimiter, async (req, res) => {
   const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
   if (!CODE_REGEX.test(code)) {
     return res.status(400).json({
@@ -255,22 +273,31 @@ app.get('/api/links/check', async (req, res) => {
   }
 });
 
-// List links created by this browser client (no login required)
+// List links created by this browser client (no login required) with pagination support
 app.get('/api/links', async (req, res) => {
   const clientId = getClientId(req);
   if (!clientId) {
-    return res.json({ links: [] });
+    return res.json({ links: [], total: 0, hasMore: false });
   }
+  const limitRaw = Number(req.query.limit);
+  const offsetRaw = Number(req.query.offset);
+  const pageLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 200;
+  const pageOffset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+
   try {
     const snap = await db
       .collection('links')
       .where('ownerId', '==', `guest:${clientId}`)
-      .limit(200)
       .get();
-    const links = snap.docs
+    const allLinks = snap.docs
       .map((d) => serializeLink(d.id, d.data() || {}))
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    return res.json({ links });
+    const sliced = allLinks.slice(pageOffset, pageOffset + pageLimit);
+    return res.json({
+      links: sliced,
+      total: allLinks.length,
+      hasMore: pageOffset + sliced.length < allLinks.length,
+    });
   } catch (err) {
     console.error('Error listing links:', err);
     return res.status(500).json({ error: 'Không thể tải danh sách đường dẫn.' });
@@ -278,7 +305,7 @@ app.get('/api/links', async (req, res) => {
 });
 
 // Create a shortened link without requiring sign-in
-app.post('/api/links', async (req, res) => {
+app.post('/api/links', createLinkLimiter, async (req, res) => {
   const clientId = getClientId(req);
   if (!clientId) {
     return res.status(400).json({ error: 'Thiếu mã định danh trình duyệt, vui lòng tải lại trang.' });
@@ -287,7 +314,7 @@ app.post('/api/links', async (req, res) => {
   const normalized = normalizeUrl(req.body?.originalUrl);
   if (!normalized) {
     return res.status(400).json({
-      error: 'Vui lòng nhập đường dẫn web hợp lệ (ví dụ: https://example.com/bai-viet).',
+      error: 'Vui lòng nhập đường dẫn web công khai hợp lệ (bắt đầu bằng http:// hoặc https://).',
     });
   }
 
@@ -321,6 +348,8 @@ app.post('/api/links', async (req, res) => {
       isActive: true,
       permanent: true,
       clickCount: 0,
+      dailyClicks: {},
+      referrerCounts: {},
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -376,6 +405,8 @@ app.post('/api/links', async (req, res) => {
         isActive: true,
         permanent: true,
         clickCount: 0,
+        dailyClicks: {},
+        referrerCounts: {},
         createdAt: nowMs,
         updatedAt: nowMs,
         lastClickedAt: null,
@@ -388,7 +419,7 @@ app.post('/api/links', async (req, res) => {
 });
 
 // Update a link owned by this browser client
-app.patch('/api/links/:code', async (req, res) => {
+app.patch('/api/links/:code', updateLinkLimiter, async (req, res) => {
   const clientId = getClientId(req);
   const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
   if (!clientId) {
@@ -414,7 +445,7 @@ app.patch('/api/links/:code', async (req, res) => {
       const normalized = normalizeUrl(req.body.originalUrl);
       if (!normalized) {
         return res.status(400).json({
-          error: 'Vui lòng nhập đường dẫn web hợp lệ (bắt đầu bằng http:// hoặc https://).',
+          error: 'Vui lòng nhập đường dẫn web công khai hợp lệ (bắt đầu bằng http:// hoặc https://).',
         });
       }
       updates.originalUrl = normalized;
@@ -468,7 +499,7 @@ async function handleRedirect(req, res) {
         renderStatusPage({
           status: 404,
           title: 'Không tìm thấy liên kết',
-          message: 'Liên kết này có thể đã bị xóa hoặc chưa từng được tạo.',
+          message: 'Liên kết này có thể đã được nhập sai hoặc chưa từng được tạo.',
           code,
         })
       );
@@ -497,13 +528,25 @@ async function handleRedirect(req, res) {
       );
     }
 
+    const dayKey = getDateKey();
+    const refHost = extractReferrerHost(req.get('referer'));
+
     try {
-      await ref.update({
-        clickCount: FieldValue.increment(1),
-        lastClickedAt: FieldValue.serverTimestamp(),
-      });
+      await ref.set(
+        {
+          clickCount: FieldValue.increment(1),
+          lastClickedAt: FieldValue.serverTimestamp(),
+          dailyClicks: {
+            [dayKey]: FieldValue.increment(1),
+          },
+          referrerCounts: {
+            [refHost]: FieldValue.increment(1),
+          },
+        },
+        { merge: true }
+      );
     } catch (updateErr) {
-      console.error('Failed to increment clickCount for', code, updateErr);
+      console.error('Failed to increment click stats for', code, updateErr);
     }
 
     res.setHeader('Cache-Control', 'no-store');
