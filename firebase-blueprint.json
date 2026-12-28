@@ -1,0 +1,64 @@
+{
+  "entities": {
+    "Link": {
+      "title": "Shortened Link",
+      "description": "A shortened URL record owned by an authenticated user, with server-managed click statistics.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Unique short alias / document ID",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "originalUrl": {
+          "type": "string",
+          "description": "Destination HTTP/HTTPS URL",
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional friendly label or note for the link",
+          "maxLength": 120
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who created the link",
+          "maxLength": 128
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether redirects are currently active"
+        },
+        "clickCount": {
+          "type": "integer",
+          "description": "Total redirect count, initialized to 0 and incremented exclusively by the server"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the link was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the link was last updated"
+        },
+        "lastClickedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the most recent redirect"
+        }
+      },
+      "required": ["code", "originalUrl", "ownerId", "isActive", "clickCount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/links/{code}": {
+      "schema": "Link",
+      "description": "Shortened URLs owned by authenticated users; redirects are served server-side via Admin SDK."
+    }
+  }
+}
