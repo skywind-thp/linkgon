@@ -6,7 +6,7 @@ import {
   QrCode,
   ExternalLink,
   Pencil,
-  Trash2,
+  Infinity as InfinityIcon,
   Search,
   BarChart3,
   Power,
@@ -286,27 +286,6 @@ export default function App() {
     }
   };
 
-  const handleDeleteLink = async (link: ShortLink) => {
-    const confirmed = window.confirm(`Bạn có chắc muốn xóa đường dẫn /${link.code}?`);
-    if (!confirmed) return;
-    try {
-      const res = await fetch(`/api/links/${encodeURIComponent(link.code)}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientId },
-      });
-      if (!res.ok) {
-        showToast('Không thể xóa đường dẫn.');
-        return;
-      }
-      setLinks((prev) => prev.filter((item) => item.code !== link.code));
-      if (latestLink?.code === link.code) setLatestLink(null);
-      showToast('Đã xóa đường dẫn.');
-    } catch (err) {
-      console.error(err);
-      showToast('Lỗi kết nối khi xóa.');
-    }
-  };
-
   const stats = useMemo(() => {
     const totalLinks = links.length;
     const totalClicks = links.reduce((sum, item) => sum + (item.clickCount || 0), 0);
@@ -349,9 +328,15 @@ export default function App() {
             </div>
           </div>
 
-          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
-            Không cần đăng nhập
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="hidden items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 sm:inline-flex">
+              <InfinityIcon className="h-3.5 w-3.5" />
+              Lưu trữ trọn đời
+            </span>
+            <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
+              Không cần đăng nhập
+            </span>
+          </div>
         </div>
       </header>
 
@@ -365,8 +350,8 @@ export default function App() {
             </span>
           </h1>
           <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            Biến đường link dài thành liên kết ngắn gọn, dễ nhớ chỉ trong một cú nhấn. Hỗ trợ tùy
-            chỉnh tên đường dẫn, tạo mã QR sắc nét và thống kê lượt truy cập.
+            Biến đường link dài thành liên kết ngắn gọn, <strong>lưu trữ trọn đời</strong> và không
+            bao giờ hết hạn. Hỗ trợ tùy chỉnh tên đường dẫn, tạo mã QR và thống kê lượt truy cập.
           </p>
         </section>
 
@@ -674,6 +659,10 @@ export default function App() {
                               >
                                 {item.isActive ? 'Hoạt động' : 'Tạm dừng'}
                               </span>
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+                                <InfinityIcon className="h-3 w-3" />
+                                Trọn đời
+                              </span>
                             </div>
 
                             {item.title && (
@@ -743,14 +732,6 @@ export default function App() {
                               aria-label={item.isActive ? 'Tạm dừng' : 'Kích hoạt lại'}
                             >
                               <Power className="h-4 w-4" />
-                            </button>
-                            <button
-                              onClick={() => handleDeleteLink(item)}
-                              className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
-                              title="Xóa"
-                              aria-label="Xóa"
-                            >
-                              <Trash2 className="h-4 w-4" />
                             </button>
                           </div>
                         </div>
