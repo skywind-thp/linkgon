@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initializeApp, getApps } from 'firebase-admin/app';
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import {
   CODE_REGEX,
   CLIENT_ID_REGEX,
   MAX_BULK_URLS,
   RESERVED_CODES,
   isBotUserAgent,
+  detectDeviceType,
   isSafeHttpUrl,
   normalizeUrl,
   normalizeTags,
@@ -31,7 +32,7 @@ const adminApp = getApps().length
 
 const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
-const app = express();
+export const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '128kb' }));
@@ -182,6 +183,7 @@ function serializeLink(docId, data) {
     clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
     dailyClicks: sanitizeNumberMap(data.dailyClicks),
     referrerCounts: sanitizeNumberMap(data.referrerCounts),
+    deviceCounts: sanitizeNumberMap(data.deviceCounts),
     createdAt: toTimestampMs(data.createdAt),
     updatedAt: toTimestampMs(data.updatedAt),
     lastClickedAt: toTimestampMs(data.lastClickedAt),
@@ -270,6 +272,127 @@ function renderStatusPage({ status, title, message, code }) {
     <h1>${escapeHtml(title)}</h1>
     <p>${message}${code ? `<br /><span class="code">/${escapeHtml(code)}</span>` : ''}</p>
     <a class="btn" href="/">Về trang chủ LinkGo</a>
+  </div>
+</body>
+</html>`;
+}
+
+function renderPreviewPage({ code, data }) {
+  const isLocked = Boolean(data.hasPassword && data.passwordHash);
+  const isActive = data.isActive !== false;
+  const tags = Array.isArray(data.tags) ? data.tags.slice(0, 5) : [];
+  let hostLabel = '';
+  if (!isLocked) {
+    try {
+      hostLabel = new URL(data.originalUrl).hostname;
+    } catch {
+      hostLabel = '';
+    }
+  }
+
+  return `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xem trước /${escapeHtml(code)} — LinkGo</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+    }
+    .card {
+      max-width: 480px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 22px;
+      padding: 32px 26px;
+      box-shadow: 0 12px 32px -16px rgba(15, 23, 42, 0.12);
+    }
+    .badge {
+      display: inline-block;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: ${isActive ? '#ecfdf5' : '#fffbeb'};
+      color: ${isActive ? '#047857' : '#b45309'};
+      margin-bottom: 12px;
+    }
+    h1 { font-size: 20px; font-weight: 800; margin-bottom: 6px; }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      color: #4f46e5;
+      font-weight: 700;
+      font-size: 15px;
+      margin-bottom: 16px;
+      display: block;
+    }
+    .box {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 18px;
+      word-break: break-all;
+    }
+    .box .label { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; margin-bottom: 4px; }
+    .box .url { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 13px; color: #0f172a; }
+    .box .host { font-size: 12px; color: #4f46e5; margin-top: 6px; font-weight: 600; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; }
+    .tag { font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 8px; background: #eef2ff; color: #4338ca; }
+    .actions { display: flex; gap: 10px; }
+    a.btn {
+      flex: 1;
+      text-align: center;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 14px;
+      padding: 12px 16px;
+      border-radius: 12px;
+    }
+    a.primary { background: #4f46e5; color: #fff; }
+    a.primary:hover { background: #4338ca; }
+    a.secondary { background: #f1f5f9; color: #334155; }
+    a.secondary:hover { background: #e2e8f0; }
+    .note { margin-top: 14px; font-size: 12px; color: #64748b; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${isActive ? 'Đang hoạt động • Lưu trữ trọn đời' : 'Liên kết đang tạm dừng'}</div>
+    <h1>${escapeHtml(data.title || 'Xem trước liên kết đích')}</h1>
+    <span class="code">/${escapeHtml(code)}</span>
+
+    <div class="box">
+      <div class="label">Đích đến</div>
+      ${
+        isLocked
+          ? '<div class="url">🔒 Liên kết này được bảo vệ bằng mật khẩu. Địa chỉ đích được ẩn cho tới khi bạn nhập đúng mật khẩu.</div>'
+          : `<div class="url">${escapeHtml(data.originalUrl)}</div>${hostLabel ? `<div class="host">Tên miền: ${escapeHtml(hostLabel)}</div>` : ''}`
+      }
+    </div>
+
+    ${
+      tags.length > 0
+        ? `<div class="tags">${tags.map((t) => `<span class="tag">#${escapeHtml(t)}</span>`).join('')}</div>`
+        : ''
+    }
+
+    <div class="actions">
+      <a class="btn secondary" href="/">Về LinkGo</a>
+      ${isActive ? `<a class="btn primary" href="/r/${escapeHtml(encodeURIComponent(code))}" rel="noopener noreferrer">${isLocked ? 'Nhập mật khẩu' : 'Tiếp tục mở'}</a>` : ''}
+    </div>
+    <p class="note">Trang xem trước an toàn này không cộng vào lượt nhấn thống kê.</p>
   </div>
 </body>
 </html>`;
@@ -407,6 +530,7 @@ async function createSingleLinkRecord({ ownerId, originalUrl, desiredAlias, titl
     clickCount: 0,
     dailyClicks: {},
     referrerCounts: {},
+    deviceCounts: {},
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
@@ -477,6 +601,7 @@ async function createSingleLinkRecord({ ownerId, originalUrl, desiredAlias, titl
       clickCount: 0,
       dailyClicks: {},
       referrerCounts: {},
+      deviceCounts: {},
       createdAt: nowMs,
       updatedAt: nowMs,
       lastClickedAt: null,
@@ -521,43 +646,56 @@ app.get('/api/links/check', checkAliasLimiter, async (req, res) => {
   }
 });
 
-// List links with composite index optimization (ownerId ASC, createdAt DESC) + safe fallback
+// List links with true Firestore cursor pagination using composite index (ownerId ASC, createdAt DESC)
 app.get('/api/links', async (req, res) => {
   const clientId = getClientId(req);
   if (!clientId) {
-    return res.json({ links: [], total: 0, hasMore: false });
+    return res.json({ links: [], total: 0, nextCursor: null, hasMore: false });
   }
   const limitRaw = Number(req.query.limit);
-  const offsetRaw = Number(req.query.offset);
-  const pageLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 50;
-  const pageOffset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+  const cursorRaw = Number(req.query.cursor);
+  const pageLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 200) : 50;
+  const cursorMs = Number.isFinite(cursorRaw) && cursorRaw > 0 ? cursorRaw : null;
   const ownerId = `guest:${clientId}`;
 
   try {
-    let snap;
+    const baseQuery = db
+      .collection('links')
+      .where('ownerId', '==', ownerId)
+      .orderBy('createdAt', 'desc');
+
+    let countPromise = null;
     try {
-      snap = await db
-        .collection('links')
-        .where('ownerId', '==', ownerId)
-        .orderBy('createdAt', 'desc')
-        .get();
+      countPromise = db.collection('links').where('ownerId', '==', ownerId).count().get();
     } catch {
-      // Fallback while composite index is still building
-      snap = await db.collection('links').where('ownerId', '==', ownerId).get();
+      countPromise = null;
     }
 
-    const allLinks = snap.docs
-      .map((d) => serializeLink(d.id, d.data() || {}))
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    let pageQuery = baseQuery.limit(pageLimit + 1);
+    if (cursorMs) {
+      pageQuery = baseQuery.startAfter(Timestamp.fromMillis(cursorMs)).limit(pageLimit + 1);
+    }
 
-    const sliced = allLinks.slice(pageOffset, pageOffset + pageLimit);
-    return res.json({
-      links: sliced,
-      total: allLinks.length,
-      hasMore: pageOffset + sliced.length < allLinks.length,
-    });
+    const snap = await pageQuery.get();
+    const docs = snap.docs;
+    const hasMore = docs.length > pageLimit;
+    const pageDocs = hasMore ? docs.slice(0, pageLimit) : docs;
+    const links = pageDocs.map((d) => serializeLink(d.id, d.data() || {}));
+    const nextCursor = hasMore && links.length > 0 ? links[links.length - 1].createdAt : null;
+
+    let total = links.length;
+    if (countPromise) {
+      try {
+        const countSnap = await countPromise;
+        total = countSnap.data().count;
+      } catch {
+        total = links.length + (hasMore ? 1 : 0);
+      }
+    }
+
+    return res.json({ links, total, nextCursor, hasMore });
   } catch (err) {
-    console.error('Error listing links:', err);
+    console.error('Error listing links with cursor:', err);
     return res.status(500).json({ error: 'Không thể tải danh sách đường dẫn.' });
   }
 });
@@ -712,13 +850,14 @@ app.delete('/api/links/:code', async (_req, res) => {
 });
 
 async function recordRedirectClick(req, ref, data) {
-  // Ignore bot/crawler preview requests so click stats stay accurate
-  if (isBotUserAgent(req.get('user-agent'))) {
+  const userAgent = req.get('user-agent') || '';
+  if (isBotUserAgent(userAgent)) {
     return;
   }
   const dayKey = getDateKey();
   const rawRefHost = extractReferrerHost(req.get('referer'));
   const refKey = resolveReferrerKey(rawRefHost, data.referrerCounts || {});
+  const deviceKey = detectDeviceType(userAgent);
 
   try {
     await ref.set(
@@ -731,6 +870,9 @@ async function recordRedirectClick(req, ref, data) {
         referrerCounts: {
           [refKey]: FieldValue.increment(1),
         },
+        deviceCounts: {
+          [deviceKey]: FieldValue.increment(1),
+        },
       },
       { merge: true }
     );
@@ -739,8 +881,51 @@ async function recordRedirectClick(req, ref, data) {
   }
 }
 
+async function handlePreview(req, res, rawCode) {
+  const code = rawCode.trim();
+  if (!CODE_REGEX.test(code) || RESERVED_CODES.has(code.toLowerCase())) {
+    return res.status(404).send(
+      renderStatusPage({
+        status: 404,
+        title: 'Không tìm thấy liên kết',
+        message: 'Đường dẫn rút gọn không hợp lệ hoặc không tồn tại.',
+        code,
+      })
+    );
+  }
+  try {
+    const snap = await db.collection('links').doc(code).get();
+    if (!snap.exists) {
+      return res.status(404).send(
+        renderStatusPage({
+          status: 404,
+          title: 'Không tìm thấy liên kết',
+          message: 'Liên kết này không tồn tại.',
+          code,
+        })
+      );
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(renderPreviewPage({ code, data: snap.data() || {} }));
+  } catch (err) {
+    console.error('Preview error for', code, err);
+    return res.status(500).send(
+      renderStatusPage({
+        status: 500,
+        title: 'Đã xảy ra lỗi',
+        message: 'Hệ thống đang bận, vui lòng thử lại sau ít phút.',
+        code,
+      })
+    );
+  }
+}
+
 async function handleRedirect(req, res) {
-  const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+  const raw = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+  if (raw.endsWith('+')) {
+    return handlePreview(req, res, raw.slice(0, -1));
+  }
+  const code = raw;
   if (!CODE_REGEX.test(code) || RESERVED_CODES.has(code.toLowerCase())) {
     return res.status(404).send(
       renderStatusPage({
@@ -907,7 +1092,8 @@ app.get('/', (_req, res) => {
 
 app.get('/:code', (req, res, next) => {
   const { code } = req.params;
-  if (!code || code.includes('.') || RESERVED_CODES.has(code.toLowerCase())) {
+  const cleanBase = code.endsWith('+') ? code.slice(0, -1) : code;
+  if (!cleanBase || cleanBase.includes('.') || RESERVED_CODES.has(cleanBase.toLowerCase())) {
     return next();
   }
   return handleRedirect(req, res);
@@ -921,8 +1107,10 @@ app.use((_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
 });
 
-const port = Number(process.env.PORT || 8080);
-const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-app.listen(port, host, () => {
-  console.log(`LinkGo server listening at http://localhost:${port}`);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const port = Number(process.env.PORT || 8080);
+  const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+  app.listen(port, host, () => {
+    console.log(`LinkGo server listening at http://localhost:${port}`);
+  });
+}

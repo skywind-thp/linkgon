@@ -10,6 +10,7 @@ export interface ShortLink {
   clickCount: number;
   dailyClicks?: Record<string, number>;
   referrerCounts?: Record<string, number>;
+  deviceCounts?: Record<string, number>;
   createdAt?: number | null;
   updatedAt?: number | null;
   lastClickedAt?: number | null;

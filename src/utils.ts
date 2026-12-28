@@ -3,11 +3,14 @@ export {
   CLIENT_ID_REGEX,
   MAX_BULK_URLS,
   MAX_TAGS,
+  VN_TIMEZONE,
   RESERVED_CODES,
   isBotUserAgent,
+  detectDeviceType,
   isPrivateOrLocalHost,
   isSafeHttpUrl,
   normalizeUrl,
+  appendUtmParams,
   normalizeTags,
   parseBulkUrls,
   extractReferrerHost,
@@ -64,6 +67,7 @@ export function formatRelativeTimeVi(ms?: number | null): string {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
+    timeZone: 'Asia/Ho_Chi_Minh',
   }).format(new Date(ms));
 }
 

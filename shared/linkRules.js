@@ -4,6 +4,7 @@ export const MAX_REFERRER_KEYS = 40;
 export const MAX_TAGS = 5;
 export const MAX_TAG_LENGTH = 24;
 export const MAX_BULK_URLS = 20;
+export const VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 
 export const RESERVED_CODES = new Set([
   'api',
@@ -35,6 +36,21 @@ const BOT_UA_REGEX =
 export function isBotUserAgent(userAgent) {
   if (typeof userAgent !== 'string' || !userAgent.trim()) return false;
   return BOT_UA_REGEX.test(userAgent);
+}
+
+/**
+ * Classifies a User-Agent into 'tablet', 'mobile', or 'desktop'.
+ */
+export function detectDeviceType(userAgent) {
+  if (typeof userAgent !== 'string' || !userAgent.trim()) return 'desktop';
+  const ua = userAgent.toLowerCase();
+  if (/ipad|tablet|playbook|silk|(android(?!.*mobi))/i.test(ua)) {
+    return 'tablet';
+  }
+  if (/mobi|iphone|ipod|android|blackberry|iemobile|opera mini/i.test(ua)) {
+    return 'mobile';
+  }
+  return 'desktop';
 }
 
 /**
@@ -137,6 +153,24 @@ export function normalizeUrl(raw) {
   }
 }
 
+export function appendUtmParams(rawUrl, utm = {}) {
+  const normalized = normalizeUrl(rawUrl);
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    const source = typeof utm.source === 'string' ? utm.source.trim().slice(0, 64) : '';
+    const medium = typeof utm.medium === 'string' ? utm.medium.trim().slice(0, 64) : '';
+    const campaign = typeof utm.campaign === 'string' ? utm.campaign.trim().slice(0, 64) : '';
+    if (source) parsed.searchParams.set('utm_source', source);
+    if (medium) parsed.searchParams.set('utm_medium', medium);
+    if (campaign) parsed.searchParams.set('utm_campaign', campaign);
+    const result = parsed.toString();
+    return result.length <= 2048 ? result : normalized;
+  } catch {
+    return normalized;
+  }
+}
+
 export function extractReferrerHost(refererHeader) {
   if (typeof refererHeader !== 'string' || !refererHeader.trim()) {
     return 'Trực tiếp';
@@ -164,11 +198,22 @@ export function resolveReferrerKey(rawHost, existingReferrers = {}) {
   return host;
 }
 
+const vnDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: VN_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/**
+ * Formats a date as YYYY-MM-DD in Vietnam time (Asia/Ho_Chi_Minh, UTC+7).
+ */
 export function getDateKey(date = new Date()) {
-  const y = date.getUTCFullYear();
-  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(date.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  const parts = vnDateFormatter.formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value;
+  const month = parts.find((p) => p.type === 'month')?.value;
+  const day = parts.find((p) => p.type === 'day')?.value;
+  return `${year}-${month}-${day}`;
 }
 
 export function normalizeTags(raw) {
