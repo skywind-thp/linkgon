@@ -3,8 +3,10 @@ export interface ShortLink {
   code: string;
   originalUrl: string;
   title?: string;
+  tags?: string[];
   isActive: boolean;
   permanent?: boolean;
+  hasPassword?: boolean;
   clickCount: number;
   dailyClicks?: Record<string, number>;
   referrerCounts?: Record<string, number>;
@@ -14,3 +16,4 @@ export interface ShortLink {
 }
 
 export type AliasStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'reserved';
+export type SortOption = 'newest' | 'most_clicks' | 'last_clicked' | 'oldest';

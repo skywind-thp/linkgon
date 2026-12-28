@@ -1,5 +1,9 @@
 export const CODE_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
 export const CLIENT_ID_REGEX = /^[a-zA-Z0-9_-]{12,80}$/;
+export const MAX_REFERRER_KEYS = 40;
+export const MAX_TAGS = 5;
+export const MAX_TAG_LENGTH = 24;
+export const MAX_BULK_URLS = 20;
 
 export const RESERVED_CODES = new Set([
   'api',
@@ -21,7 +25,17 @@ export const RESERVED_CODES = new Set([
   'index',
   'static',
   'public',
+  'manifest',
+  'sw',
 ]);
+
+const BOT_UA_REGEX =
+  /bot|crawler|spider|slurp|facebookexternalhit|facebot|twitterbot|telegrambot|discordbot|slackbot|whatsapp|zalobot|zalo|linkedinbot|pinterest|preview|embedly|quora link preview|vkshare|skypeuripreview|applebot|google-inspectiontool|curl\/|wget\/|python-requests|go-http-client|headlesschrome/i;
+
+export function isBotUserAgent(userAgent) {
+  if (typeof userAgent !== 'string' || !userAgent.trim()) return false;
+  return BOT_UA_REGEX.test(userAgent);
+}
 
 /**
  * Blocks localhost, private RFC1918 IPv4 ranges, link-local, metadata,
@@ -135,6 +149,21 @@ export function extractReferrerHost(refererHeader) {
   }
 }
 
+/**
+ * Caps distinct keys in referrerCounts so Firestore documents never exceed 1 MB.
+ */
+export function resolveReferrerKey(rawHost, existingReferrers = {}) {
+  const host = rawHost && typeof rawHost === 'string' ? rawHost.slice(0, 80) : 'Trực tiếp';
+  if (Object.prototype.hasOwnProperty.call(existingReferrers || {}, host)) {
+    return host;
+  }
+  const existingKeys = Object.keys(existingReferrers || {});
+  if (existingKeys.length >= MAX_REFERRER_KEYS) {
+    return 'Khác';
+  }
+  return host;
+}
+
 export function getDateKey(date = new Date()) {
   const y = date.getUTCFullYear();
   const m = String(date.getUTCMonth() + 1).padStart(2, '0');
@@ -142,8 +171,32 @@ export function getDateKey(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
-export function sanitizeCodeKeyForField(host) {
-  // Firestore map keys cannot contain dots safely in dot-notation update(),
-  // so replace '.' with '_dot_' or use merge. Here we use nested object set() with merge.
-  return String(host || 'Trực tiếp').slice(0, 80);
+export function normalizeTags(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const seen = new Set();
+  const result = [];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const tag = item.trim().replace(/^#+/, '').replace(/\s+/g, ' ').slice(0, MAX_TAG_LENGTH);
+    if (!tag) continue;
+    const lower = tag.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    result.push(tag);
+    if (result.length >= MAX_TAGS) break;
+  }
+  return result;
+}
+
+export function parseBulkUrls(raw) {
+  if (typeof raw !== 'string') return [];
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines.slice(0, MAX_BULK_URLS);
 }

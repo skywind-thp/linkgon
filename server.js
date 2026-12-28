@@ -8,10 +8,14 @@ import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import {
   CODE_REGEX,
   CLIENT_ID_REGEX,
+  MAX_BULK_URLS,
   RESERVED_CODES,
+  isBotUserAgent,
   isSafeHttpUrl,
   normalizeUrl,
+  normalizeTags,
   extractReferrerHost,
+  resolveReferrerKey,
   getDateKey,
 } from './shared/linkRules.js';
 
@@ -30,7 +34,8 @@ const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '128kb' }));
+app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 
 // Security headers
 app.use((_req, res, next) => {
@@ -42,8 +47,8 @@ app.use((_req, res, next) => {
 });
 
 // Simple fixed-window in-memory rate limiter (per IP + bucket)
-const rateBuckets = new Map();
 export function createRateLimiter({ windowMs, max, message }) {
+  const rateBuckets = new Map();
   return (req, res, next) => {
     const now = Date.now();
     const ip = (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
@@ -63,7 +68,6 @@ export function createRateLimiter({ windowMs, max, message }) {
         error: message || `Bạn thao tác quá nhanh, vui lòng thử lại sau ${retryAfterSec} giây.`,
       });
     }
-    // Occasional cleanup to keep memory bounded
     if (rateBuckets.size > 5000) {
       for (const [k, v] of rateBuckets) {
         if (now >= v.resetAt) rateBuckets.delete(k);
@@ -79,6 +83,12 @@ const createLinkLimiter = createRateLimiter({
   message: 'Bạn tạo quá nhiều đường dẫn trong 1 phút. Vui lòng chờ giây lát rồi thử lại.',
 });
 
+const bulkLinkLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 8,
+  message: 'Bạn tạo hàng loạt quá nhanh. Vui lòng chờ giây lát rồi thử lại.',
+});
+
 const checkAliasLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   max: 60,
@@ -91,6 +101,12 @@ const updateLinkLimiter = createRateLimiter({
   message: 'Bạn cập nhật quá nhanh. Vui lòng thử lại sau ít giây.',
 });
 
+const unlockLinkLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 15,
+  message: 'Bạn thử mật khẩu quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.',
+});
+
 const SHORT_ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function generateShortCode(length = 6) {
@@ -100,6 +116,26 @@ function generateShortCode(length = 6) {
     out += SHORT_ALPHABET[bytes[i] % SHORT_ALPHABET.length];
   }
   return out;
+}
+
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 32).toString('hex');
+  return { salt, hash };
+}
+
+export function verifyPassword(password, salt, expectedHash) {
+  if (typeof password !== 'string' || typeof salt !== 'string' || typeof expectedHash !== 'string') {
+    return false;
+  }
+  try {
+    const actual = crypto.scryptSync(password, salt, 32);
+    const expected = Buffer.from(expectedHash, 'hex');
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
 }
 
 function getClientId(req) {
@@ -133,13 +169,16 @@ function sanitizeNumberMap(raw) {
 }
 
 function serializeLink(docId, data) {
+  // Never expose passwordHash or passwordSalt to clients
   return {
     id: docId,
     code: String(data.code || docId),
     originalUrl: String(data.originalUrl || ''),
     title: typeof data.title === 'string' ? data.title : '',
+    tags: Array.isArray(data.tags) ? data.tags.slice(0, 5) : [],
     isActive: data.isActive !== false,
     permanent: data.permanent !== false,
+    hasPassword: Boolean(data.hasPassword && data.passwordHash),
     clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
     dailyClicks: sanitizeNumberMap(data.dailyClicks),
     referrerCounts: sanitizeNumberMap(data.referrerCounts),
@@ -236,6 +275,215 @@ function renderStatusPage({ status, title, message, code }) {
 </html>`;
 }
 
+function renderPasswordPage({ code, title, errorMessage }) {
+  return `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Liên kết được bảo vệ — LinkGo</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+    }
+    .card {
+      max-width: 420px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 20px;
+      padding: 36px 28px;
+      box-shadow: 0 10px 30px -15px rgba(15, 23, 42, 0.08);
+    }
+    .icon {
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 14px;
+      border-radius: 14px;
+      background: #eef2ff;
+      color: #4f46e5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+    }
+    h1 { font-size: 20px; font-weight: 700; text-align: center; margin-bottom: 6px; }
+    .sub { font-size: 13px; color: #64748b; text-align: center; margin-bottom: 20px; }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      background: #f1f5f9;
+      padding: 2px 7px;
+      border-radius: 6px;
+      color: #4f46e5;
+      font-weight: 600;
+    }
+    input {
+      width: 100%;
+      padding: 12px 14px;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      font-size: 14px;
+      outline: none;
+      margin-bottom: 12px;
+    }
+    input:focus { border-color: #4f46e5; box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12); }
+    button {
+      width: 100%;
+      background: #4f46e5;
+      color: #ffffff;
+      border: none;
+      padding: 12px 18px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:hover { background: #4338ca; }
+    .err {
+      background: #fff1f2;
+      color: #be123c;
+      border: 1px solid #fecdd3;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      text-align: center;
+    }
+    .back { display: block; text-align: center; margin-top: 16px; font-size: 12px; color: #64748b; text-decoration: none; }
+    .back:hover { color: #4f46e5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🔒</div>
+    <h1>Liên kết có mật khẩu</h1>
+    <p class="sub">${title ? `${escapeHtml(title)}<br />` : ''}<span class="code">/${escapeHtml(code)}</span></p>
+    ${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ''}
+    <form method="POST" action="/r/${escapeHtml(encodeURIComponent(code))}">
+      <input type="password" name="password" placeholder="Nhập mật khẩu để truy cập..." required autofocus maxlength="128" />
+      <button type="submit">Mở liên kết</button>
+    </form>
+    <a class="back" href="/">Về trang chủ LinkGo</a>
+  </div>
+</body>
+</html>`;
+}
+
+async function createSingleLinkRecord({ ownerId, originalUrl, desiredAlias, title, tags, password, isActive = true }) {
+  const normalized = normalizeUrl(originalUrl);
+  if (!normalized) {
+    return { error: 'Đường dẫn web công khai không hợp lệ.', status: 400 };
+  }
+
+  const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 120) : '';
+  const cleanTags = normalizeTags(tags);
+  const cleanAlias = typeof desiredAlias === 'string' ? desiredAlias.trim() : '';
+
+  if (cleanAlias) {
+    if (!CODE_REGEX.test(cleanAlias)) {
+      return { error: 'Tên rút gọn tùy chỉnh gồm 3–40 ký tự (chữ, số, dấu - hoặc _).', status: 400 };
+    }
+    if (RESERVED_CODES.has(cleanAlias.toLowerCase())) {
+      return { error: 'Tên rút gọn này được hệ thống sử dụng, vui lòng chọn tên khác.', status: 409 };
+    }
+  }
+
+  const nowMs = Date.now();
+  const baseDoc = {
+    originalUrl: normalized,
+    ownerId,
+    isActive: Boolean(isActive),
+    permanent: true,
+    tags: cleanTags,
+    clickCount: 0,
+    dailyClicks: {},
+    referrerCounts: {},
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (cleanTitle) {
+    baseDoc.title = cleanTitle;
+  }
+
+  let hasPassword = false;
+  if (typeof password === 'string' && password.length > 0) {
+    if (password.length > 128) {
+      return { error: 'Mật khẩu tối đa 128 ký tự.', status: 400 };
+    }
+    const { salt, hash } = hashPassword(password);
+    baseDoc.hasPassword = true;
+    baseDoc.passwordSalt = salt;
+    baseDoc.passwordHash = hash;
+    hasPassword = true;
+  }
+
+  let finalCode = cleanAlias;
+  if (finalCode) {
+    try {
+      await db.collection('links').doc(finalCode).create({
+        ...baseDoc,
+        code: finalCode,
+      });
+    } catch (err) {
+      if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
+        return { error: 'Tên rút gọn này đã có người sử dụng, vui lòng chọn tên khác.', status: 409 };
+      }
+      throw err;
+    }
+  } else {
+    let created = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const candidate = generateShortCode(attempt < 3 ? 6 : 7);
+      if (RESERVED_CODES.has(candidate.toLowerCase())) continue;
+      try {
+        await db.collection('links').doc(candidate).create({
+          ...baseDoc,
+          code: candidate,
+        });
+        finalCode = candidate;
+        created = true;
+        break;
+      } catch (err) {
+        if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!created) {
+      return { error: 'Không thể tạo mã rút gọn lúc này, vui lòng thử lại.', status: 503 };
+    }
+  }
+
+  return {
+    link: {
+      id: finalCode,
+      code: finalCode,
+      originalUrl: normalized,
+      title: cleanTitle,
+      tags: cleanTags,
+      isActive: Boolean(isActive),
+      permanent: true,
+      hasPassword,
+      clickCount: 0,
+      dailyClicks: {},
+      referrerCounts: {},
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      lastClickedAt: null,
+    },
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
@@ -273,7 +521,7 @@ app.get('/api/links/check', checkAliasLimiter, async (req, res) => {
   }
 });
 
-// List links created by this browser client (no login required) with pagination support
+// List links with composite index optimization (ownerId ASC, createdAt DESC) + safe fallback
 app.get('/api/links', async (req, res) => {
   const clientId = getClientId(req);
   if (!clientId) {
@@ -281,17 +529,27 @@ app.get('/api/links', async (req, res) => {
   }
   const limitRaw = Number(req.query.limit);
   const offsetRaw = Number(req.query.offset);
-  const pageLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 200;
+  const pageLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 50;
   const pageOffset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+  const ownerId = `guest:${clientId}`;
 
   try {
-    const snap = await db
-      .collection('links')
-      .where('ownerId', '==', `guest:${clientId}`)
-      .get();
+    let snap;
+    try {
+      snap = await db
+        .collection('links')
+        .where('ownerId', '==', ownerId)
+        .orderBy('createdAt', 'desc')
+        .get();
+    } catch {
+      // Fallback while composite index is still building
+      snap = await db.collection('links').where('ownerId', '==', ownerId).get();
+    }
+
     const allLinks = snap.docs
       .map((d) => serializeLink(d.id, d.data() || {}))
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
     const sliced = allLinks.slice(pageOffset, pageOffset + pageLimit);
     return res.json({
       links: sliced,
@@ -304,118 +562,78 @@ app.get('/api/links', async (req, res) => {
   }
 });
 
-// Create a shortened link without requiring sign-in
+// Create a single shortened link without requiring sign-in
 app.post('/api/links', createLinkLimiter, async (req, res) => {
   const clientId = getClientId(req);
   if (!clientId) {
     return res.status(400).json({ error: 'Thiếu mã định danh trình duyệt, vui lòng tải lại trang.' });
   }
 
-  const normalized = normalizeUrl(req.body?.originalUrl);
-  if (!normalized) {
-    return res.status(400).json({
-      error: 'Vui lòng nhập đường dẫn web công khai hợp lệ (bắt đầu bằng http:// hoặc https://).',
-    });
-  }
-
-  const desiredAlias = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-  if (title.length > 120) {
-    return res.status(400).json({ error: 'Ghi chú / tiêu đề tối đa 120 ký tự.' });
-  }
-
-  if (desiredAlias) {
-    if (!CODE_REGEX.test(desiredAlias)) {
-      return res.status(400).json({
-        error: 'Tên rút gọn tùy chỉnh gồm 3–40 ký tự (chữ, số, dấu - hoặc _).',
-      });
-    }
-    if (RESERVED_CODES.has(desiredAlias.toLowerCase())) {
-      return res.status(409).json({
-        error: 'Tên rút gọn này được hệ thống sử dụng, vui lòng chọn tên khác.',
-      });
-    }
-  }
-
-  const ownerId = `guest:${clientId}`;
-
   try {
-    let finalCode = desiredAlias;
-    const nowMs = Date.now();
-    const baseDoc = {
-      originalUrl: normalized,
-      ownerId,
+    const result = await createSingleLinkRecord({
+      ownerId: `guest:${clientId}`,
+      originalUrl: req.body?.originalUrl,
+      desiredAlias: req.body?.code,
+      title: req.body?.title,
+      tags: req.body?.tags,
+      password: req.body?.password,
       isActive: true,
-      permanent: true,
-      clickCount: 0,
-      dailyClicks: {},
-      referrerCounts: {},
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    };
-    if (title) {
-      baseDoc.title = title;
-    }
-
-    if (finalCode) {
-      try {
-        await db.collection('links').doc(finalCode).create({
-          ...baseDoc,
-          code: finalCode,
-        });
-      } catch (err) {
-        if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
-          return res.status(409).json({
-            error: 'Tên rút gọn này đã có người sử dụng, vui lòng chọn tên khác.',
-          });
-        }
-        throw err;
-      }
-    } else {
-      let created = false;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const candidate = generateShortCode(attempt < 3 ? 6 : 7);
-        if (RESERVED_CODES.has(candidate.toLowerCase())) continue;
-        try {
-          await db.collection('links').doc(candidate).create({
-            ...baseDoc,
-            code: candidate,
-          });
-          finalCode = candidate;
-          created = true;
-          break;
-        } catch (err) {
-          if (err?.code === 6 || String(err?.message || '').includes('ALREADY_EXISTS')) {
-            continue;
-          }
-          throw err;
-        }
-      }
-      if (!created) {
-        return res.status(503).json({ error: 'Không thể tạo mã rút gọn lúc này, vui lòng thử lại.' });
-      }
-    }
-
-    return res.status(201).json({
-      link: {
-        id: finalCode,
-        code: finalCode,
-        originalUrl: normalized,
-        title,
-        isActive: true,
-        permanent: true,
-        clickCount: 0,
-        dailyClicks: {},
-        referrerCounts: {},
-        createdAt: nowMs,
-        updatedAt: nowMs,
-        lastClickedAt: null,
-      },
     });
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error });
+    }
+    return res.status(201).json({ link: result.link });
   } catch (err) {
     console.error('Error creating link:', err);
     return res.status(500).json({ error: 'Không thể tạo đường dẫn lúc này, vui lòng thử lại.' });
   }
+});
+
+// Bulk create / JSON import (up to 20 items per request)
+app.post('/api/links/bulk', bulkLinkLimiter, async (req, res) => {
+  const clientId = getClientId(req);
+  if (!clientId) {
+    return res.status(400).json({ error: 'Thiếu mã định danh trình duyệt, vui lòng tải lại trang.' });
+  }
+
+  const rawItems = Array.isArray(req.body?.items)
+    ? req.body.items
+    : Array.isArray(req.body?.urls)
+      ? req.body.urls.map((u) => ({ originalUrl: u, tags: req.body?.tags }))
+      : [];
+
+  if (rawItems.length === 0) {
+    return res.status(400).json({ error: 'Vui lòng nhập ít nhất 1 đường dẫn hợp lệ.' });
+  }
+
+  const ownerId = `guest:${clientId}`;
+  const batch = rawItems.slice(0, MAX_BULK_URLS);
+  const created = [];
+  const skipped = [];
+
+  for (const item of batch) {
+    try {
+      const result = await createSingleLinkRecord({
+        ownerId,
+        originalUrl: item?.originalUrl,
+        desiredAlias: item?.code,
+        title: item?.title,
+        tags: item?.tags ?? req.body?.tags,
+        password: item?.password,
+        isActive: item?.isActive !== false,
+      });
+      if (result.error) {
+        skipped.push({ originalUrl: String(item?.originalUrl || ''), reason: result.error });
+      } else {
+        created.push(result.link);
+      }
+    } catch (err) {
+      console.error('Bulk item failed:', err);
+      skipped.push({ originalUrl: String(item?.originalUrl || ''), reason: 'Lỗi máy chủ' });
+    }
+  }
+
+  return res.status(201).json({ created, skipped });
 });
 
 // Update a link owned by this browser client
@@ -457,8 +675,24 @@ app.patch('/api/links/:code', updateLinkLimiter, async (req, res) => {
       }
       updates.title = title;
     }
+    if (req.body?.tags !== undefined) {
+      updates.tags = normalizeTags(req.body.tags);
+    }
     if (req.body?.isActive !== undefined) {
       updates.isActive = Boolean(req.body.isActive);
+    }
+    if (req.body?.removePassword === true) {
+      updates.hasPassword = false;
+      updates.passwordHash = FieldValue.delete();
+      updates.passwordSalt = FieldValue.delete();
+    } else if (typeof req.body?.password === 'string' && req.body.password.length > 0) {
+      if (req.body.password.length > 128) {
+        return res.status(400).json({ error: 'Mật khẩu tối đa 128 ký tự.' });
+      }
+      const { salt, hash } = hashPassword(req.body.password);
+      updates.hasPassword = true;
+      updates.passwordSalt = salt;
+      updates.passwordHash = hash;
     }
 
     await ref.update(updates);
@@ -476,6 +710,34 @@ app.delete('/api/links/:code', async (_req, res) => {
     error: 'Liên kết rút gọn được lưu trữ trọn đời và không thể xóa. Bạn có thể tạm dừng chuyển hướng hoặc cập nhật đường dẫn đích.',
   });
 });
+
+async function recordRedirectClick(req, ref, data) {
+  // Ignore bot/crawler preview requests so click stats stay accurate
+  if (isBotUserAgent(req.get('user-agent'))) {
+    return;
+  }
+  const dayKey = getDateKey();
+  const rawRefHost = extractReferrerHost(req.get('referer'));
+  const refKey = resolveReferrerKey(rawRefHost, data.referrerCounts || {});
+
+  try {
+    await ref.set(
+      {
+        clickCount: FieldValue.increment(1),
+        lastClickedAt: FieldValue.serverTimestamp(),
+        dailyClicks: {
+          [dayKey]: FieldValue.increment(1),
+        },
+        referrerCounts: {
+          [refKey]: FieldValue.increment(1),
+        },
+      },
+      { merge: true }
+    );
+  } catch (updateErr) {
+    console.error('Failed to increment click stats for', ref.id, updateErr);
+  }
+}
 
 async function handleRedirect(req, res) {
   const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
@@ -528,27 +790,17 @@ async function handleRedirect(req, res) {
       );
     }
 
-    const dayKey = getDateKey();
-    const refHost = extractReferrerHost(req.get('referer'));
-
-    try {
-      await ref.set(
-        {
-          clickCount: FieldValue.increment(1),
-          lastClickedAt: FieldValue.serverTimestamp(),
-          dailyClicks: {
-            [dayKey]: FieldValue.increment(1),
-          },
-          referrerCounts: {
-            [refHost]: FieldValue.increment(1),
-          },
-        },
-        { merge: true }
+    if (data.hasPassword && data.passwordHash && data.passwordSalt) {
+      return res.status(200).send(
+        renderPasswordPage({
+          code,
+          title: data.title || '',
+          errorMessage: '',
+        })
       );
-    } catch (updateErr) {
-      console.error('Failed to increment click stats for', code, updateErr);
     }
 
+    await recordRedirectClick(req, ref, data);
     res.setHeader('Cache-Control', 'no-store');
     return res.redirect(302, data.originalUrl);
   } catch (err) {
@@ -564,7 +816,87 @@ async function handleRedirect(req, res) {
   }
 }
 
+async function handleUnlockRedirect(req, res) {
+  const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+  const submittedPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!CODE_REGEX.test(code) || RESERVED_CODES.has(code.toLowerCase())) {
+    return res.status(404).send(
+      renderStatusPage({
+        status: 404,
+        title: 'Không tìm thấy liên kết',
+        message: 'Đường dẫn rút gọn không hợp lệ hoặc không tồn tại.',
+        code,
+      })
+    );
+  }
+
+  try {
+    const ref = db.collection('links').doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(404).send(
+        renderStatusPage({
+          status: 404,
+          title: 'Không tìm thấy liên kết',
+          message: 'Liên kết này không tồn tại.',
+          code,
+        })
+      );
+    }
+
+    const data = snap.data() || {};
+    if (data.isActive === false) {
+      return res.status(410).send(
+        renderStatusPage({
+          status: 410,
+          title: 'Liên kết đang tạm dừng',
+          message: 'Chủ sở hữu đã tạm ngừng chuyển hướng cho đường dẫn này.',
+          code,
+        })
+      );
+    }
+
+    if (data.hasPassword && data.passwordHash && data.passwordSalt) {
+      if (!verifyPassword(submittedPassword, data.passwordSalt, data.passwordHash)) {
+        return res.status(401).send(
+          renderPasswordPage({
+            code,
+            title: data.title || '',
+            errorMessage: 'Mật khẩu không chính xác. Vui lòng thử lại.',
+          })
+        );
+      }
+    }
+
+    if (!isSafeHttpUrl(data.originalUrl)) {
+      return res.status(400).send(
+        renderStatusPage({
+          status: 400,
+          title: 'Liên kết đích không hợp lệ',
+          message: 'Không thể chuyển hướng tới địa chỉ không an toàn.',
+          code,
+        })
+      );
+    }
+
+    await recordRedirectClick(req, ref, data);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.redirect(302, data.originalUrl);
+  } catch (err) {
+    console.error('Unlock error for', code, err);
+    return res.status(500).send(
+      renderStatusPage({
+        status: 500,
+        title: 'Đã xảy ra lỗi',
+        message: 'Hệ thống đang bận, vui lòng thử truy cập lại sau ít phút.',
+        code,
+      })
+    );
+  }
+}
+
 app.get('/r/:code', handleRedirect);
+app.post('/r/:code', unlockLinkLimiter, handleUnlockRedirect);
 
 const distDir = path.join(__dirname, 'dist');
 app.use(express.static(distDir, { index: false }));

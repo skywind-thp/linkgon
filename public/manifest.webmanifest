@@ -1,0 +1,18 @@
+{
+  "name": "LinkGo — Rút gọn đường dẫn trọn đời",
+  "short_name": "LinkGo",
+  "description": "Công cụ rút gọn link web miễn phí, không cần đăng nhập, lưu trữ trọn đời, mã QR PNG/SVG và thống kê chi tiết.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
