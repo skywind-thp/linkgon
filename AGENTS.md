@@ -1,7 +1,7 @@
 # AGENTS.md - Quy tắc điều phối, tối ưu Model & Tiết kiệm Quota (Gói Pro)
 
 ## 1. Nguyên tắc vận hành chung
-- **Nguồn sự thật duy nhất (Single Source of Truth):** Mọi kế hoạch, tiến độ và bàn giao giữa các model đều phải ghi vào file `TASKS.md` tại thư mục gốc.
+- **Nguồn sự thật duy nhất (Single Source of Truth):** Mọi kế hoạch, tiến độ và bàn giao giữa các model đều phải ghi vào file `TASKS.md` tại thư mục gốc. Nếu file chưa tồn tại, agent phải tạo file trước khi sử dụng.
 - **Tiết kiệm ngữ cảnh (Context Hygiene):** Trả lời ngắn gọn, đi thẳng vào kết quả, không giải thích dài dòng. Khi hoàn thành 1 phase trong `TASKS.md`, tóm tắt ngắn gọn kết quả để người dùng mở phiên chat mới (**New Session**) mà không mất ngữ cảnh.
 - **Tự động cảnh báo đổi Model:** Trước khi bắt đầu một tác vụ không khớp với thế mạnh hiện tại hoặc quá đắt so với độ khó, hãy dừng lại và đề xuất người dùng chuyển sang model + mức Thinking phù hợp theo bảng phân vai dưới đây.
 
