@@ -5,18 +5,26 @@
 @layer base {
   html {
     font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #f7f8fc;
+  }
+
+  .dark body {
+    background-color: #020617;
   }
 }
 
-.bg-grid {
-  background-size: 28px 28px;
-  background-image:
-    linear-gradient(to right, rgba(99, 102, 241, 0.045) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(99, 102, 241, 0.045) 1px, transparent 1px);
+.bg-linkgo-canvas {
+  background-color: #f7f8fc;
+  background-image: radial-gradient(circle at 12% 8%, rgba(91, 70, 246, 0.055), transparent 36%),
+    radial-gradient(circle at 88% 18%, rgba(123, 108, 246, 0.06), transparent 34%);
 }
 
-.dark .bg-grid {
-  background-image:
-    linear-gradient(to right, rgba(129, 140, 248, 0.07) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(129, 140, 248, 0.07) 1px, transparent 1px);
+.dark .bg-linkgo-canvas {
+  background-color: #020617;
+  background-image: radial-gradient(circle at 12% 8%, rgba(99, 102, 241, 0.12), transparent 38%),
+    radial-gradient(circle at 88% 18%, rgba(139, 92, 246, 0.1), transparent 34%);
 }
